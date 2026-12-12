@@ -26,7 +26,8 @@ the evidence is in the change's report.
 
 ## Workflow
 
-- Build with `make`; objects go to `build/`. `make test` runs the server's unit tests (mock engine, no GPU).
+- Build with `make` (`CUDA=/path` overrides the toolkit, default `/usr/local/cuda-13.4`); objects go to `build/`.
+  `make test` runs the server's unit tests (mock engine, no GPU).
 - Experiments work in their own copy of the tree, never in the production tree, and hand back a patch against the
   current tree (rebased if main moved on meanwhile).
 - Keep a change atomic: one idea, its measurements (before / after, the same session), its quality checks, its limits.
@@ -34,6 +35,41 @@ the evidence is in the change's report.
   measuring (docs/ENV.md lists the ones that exist). Dead experiments do not stay in the tree.
 - Back up before a risky merge (the tree is not under version control on this machine: `tar czf
   ~/jade-backup/src-$(date +%m%d%H%M).tgz src`).
+
+## Running the engine directly
+
+Users run the server (`./run.sh`), which starts `jade --serve`. For benches and checks the engine also runs on its own,
+with a prompt given as token ids (`./jade --help-dev` lists the modes, docs/ENV.md every setting):
+
+    ./jade --ids 248045,846,198 -n 64                       # raw ids in, text out
+    ./jade --ids @bench/chat0.ids -n 400 --spec 15 --drafter hybrid
+    ./jade --ids @eval/code.ids --ppl                       # perplexity (eval/ppl.sh runs all three texts)
+
+The `.ids` files in `bench/` and `eval/` are pre-tokenized prompts, comma-separated token ids, so that benches and
+perplexity runs do not depend on the tokenizer or the chat template. Every GPU command on the reference machine takes
+the GPU lock (`flock /tmp/minillm-gpu.lock <cmd>`; docs/BENCHMARKING.md).
+
+## The data directory
+
+`$JADE_DATA` (default `~/jade-data`; `-m DIR` overrides), filled by `tools/download.sh` (which `./setup.sh` runs; it
+pins revisions and checks sha256s; `--from DIR`, `--no-vision`, `--check`):
+
+    Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf   the model (unsloth UD-Q4_K_XL, two shards)
+    Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf   (shard 2 is the PLE table, kept in pinned RAM)
+    requant/                    QWEN4_QUANT cache (routed experts as Q4_K by default; written on first load)
+    dflash2/model.safetensors   DFlash2 drafter (RadixArk), the engine default (orig)
+    dflash2/model-ft.safetensors   optional: the same, fine-tuned locally on the target's own outputs (ft; not published)
+    dflash2/extra_vocab.txt     draft vocabulary supplement (from data/)
+    dflash2/qwen4-mtp.txt       the base draft vocabulary list (from data/)
+    vision/visual.safetensors   vision tower weights (image input only)
+
+Pin the GGUF revision: unsloth's later commits (2026-12-07, "Official Qwen4 MTP update") rewrote shard 1, and jade is
+verified with the earlier one (`85a5118`).
+
+The fine-tuned drafter (`QWEN4_DF_WEIGHTS=ft`) was trained on the target's own greedy outputs over code, chat,
+reasoning and pi sessions, and decodes 12.5% faster on held-out pi sessions. The engine's default stays `orig`, so
+benches and verification runs compare like for like; the drafter only changes which drafts are proposed, never the
+output distribution (greedy output can differ at near-ties).
 
 ## Code style
 

@@ -6,7 +6,16 @@
 #include "jade.h"
 
 static const char *usage =
-    "usage: jade --ids 1,2,3 | --ids @file [options]\n"
+    "usage: jade --serve [-m DIR]\n"
+    "  The inference engine behind jade's OpenAI-compatible server. You normally do not run it yourself: ./run.sh\n"
+    "  (or the systemd unit) starts the server, which starts `jade --serve` and talks to it over stdin / stdout.\n"
+    "  -m DIR            data directory with the weights (default $JADE_DATA, else ~/jade-data)\n"
+    "  -h, --help        this help; --help-dev lists the developer modes\n"
+    "settings: docs/ENV.md\n";
+
+// Developer modes (benches, quality checks): docs/DEVELOPMENT.md and docs/BENCHMARKING.md
+static const char *usage_dev =
+    "usage: jade --ids 1,2,3 | --ids @file [options]   (developer modes)\n"
     "       jade --serve [options]   (protocol v1 on stdin / stdout, docs/serve-protocol.md)\n"
     "  -m DIR            data directory (default $JADE_DATA, else ~/jade-data)\n"
     "  -n N              tokens to generate (default 128)\n"
@@ -15,7 +24,7 @@ static const char *usage =
     "  --dump            write the last prompt row's logits to $QWEN4_LOGITS_OUT (default /tmp/jade-logits.bin)\n"
     "  --ppl             perplexity of the prompt under teacher forcing\n"
     "  --dfeval START    offline DFlash2 acceptance from position START\n"
-    "environment: docs/ENV.md\n";
+    "environment: docs/ENV.md, \"Developer and benchmark settings\"\n";
 
 // the data directory: -m, else $JADE_DATA, else ~/jade-data
 static const char *data_dir(const char *arg) {
@@ -219,6 +228,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--dfeval") && i + 1 < argc) { dfeval_start = atoi(argv[++i]); spec = 7; drafter = "dflash"; }
         else if (!strcmp(argv[i], "--serve")) { serve_mode = 1; if (!spec) spec = 15; drafter = "hybrid"; ids_arg = "0"; }
         else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { fputs(usage, stdout); return 0; }
+        else if (!strcmp(argv[i], "--help-dev")) { fputs(usage_dev, stdout); return 0; }
     }
     if (!ids_arg) { fputs(usage, stderr); return 1; }
     const char *dir = data_dir(dir_arg);

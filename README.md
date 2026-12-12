@@ -1,72 +1,202 @@
 # jade
 
-A fast inference engine for **Qwen4-35B-A3B on a single RTX 5090**, optimized for one user at a time (one session,
-one request in flight), such as a coding agent. C/CUDA engine, OpenAI-compatible Python server, no framework
-underneath. It was built for the pi coding agent.
+jade runs **Qwen4-35B-A3B on a single NVIDIA RTX 5090** behind an OpenAI-compatible API. It is tuned for one user at
+a time, such as a coding agent working through a long session: it keeps the time to each token short rather than
+serving many users at once. It is a C/CUDA inference engine with a small Python server in front of it, and no
+framework underneath.
 
-Every design choice in jade optimizes the latency of one session: decode is a chain of ~500 dependent kernels per
-verify pass launched with programmatic dependent launch and replayed as CUDA graphs, speculative decoding with two
-drafters (prompt lookup and DFlash2), a batched tensor-core prefill, prefix checkpoints for multi-turn agent sessions,
-and context up to 1M tokens. It does not batch requests from different users; see [Limitations](#limitations).
+- **OpenAI-compatible chat completions**: streaming, tool calls, reasoning (`reasoning_effort`), stop strings, usage
+  with cached-token counts. Works with the OpenAI SDKs, the pi coding agent and other OpenAI-compatible clients.
+- **Fast single-session decode**: speculative decoding with two drafters, exact sampling (the output distribution is
+  the model's own).
+- **Fast prompt reading**: tens of thousands of prompt tokens a second, and a multi-turn conversation reads only what
+  is new each turn.
+- **Long context**: 256K tokens by default, up to 1M.
+- **Repeatable**: the same request gives the same output.
+- **Optional image input**, on a second GPU or on the CPU. Text needs only the 5090.
+- **One command to set up**: `./setup.sh` checks the machine, builds, and downloads the pinned, checksummed weights.
 
-(jade was called minillm while it was being built; see "Rename" below.)
+## Requirements
 
-## Highlights
-
-- **Built for latency, not throughput.** A decode step is ~500 dependent kernels; every one is launched with
-  programmatic dependent launch and loads its weights before waiting on its predecessor, the whole pass is one CUDA
-  graph, and the hottest chains are fused into single launches. Plain decode without speculation runs at 334 tok/s.
-- **Verifying 8 tokens costs less than 2 steps.** Persistent int8 tensor-core GEMVs fed by TMA pipelines keep a
-  verify window's cost nearly flat in its width (T=1 2.8 ms, T=8 5.2 ms), so speculative decoding pays.
-- **Drafting tuned for a coding agent:** prompt lookup for edits that copy their context, a 0.4 ms DFlash2 block
-  drafter (4-bit, reduced vocabulary) for the rest, and a window policy that maximizes tokens per millisecond.
-  Sampling stays exact. A locally fine-tuned drafter adds 12.5% on pi sessions (not published, see Limitations).
-- **Prefill as GEMMs:** expert-grouped MoE with fused SwiGLU, chunked DeltaNet on tensor cores, and two chunk lanes in
-  a wavefront: 25k tok/s at 1K tokens, 34–37k tok/s from 4K to 64K.
-- **Agent-session aware:** prefix checkpoints restore a conversation's state, and shared-prefix slots bring a new pi
-  session's time to first token from 132 ms to 35 ms.
-- **Up to 1M tokens** with int8 and Hadamard-rotated 4-bit K/V and a sparse top-512-block indexer; needle retrieval
-  passes at 500K and 1M.
-- **Repeatable output.** Identical requests give identical output across requests and processes, and every change is
-  checked for bit-identical logits; PPL stays within +2% of the unmodified weights.
-- **Small and self-contained:** ~10K lines of C/CUDA and a plain-Python server, no framework.
-
-How it works and how it got here: [docs/DESIGN.md](docs/DESIGN.md).
-
-## Measurements
-
-jade's own numbers on the reference machine (RTX 5090, driver 580, CUDA 13.4), measured 2026-12-12 with the scripts
-in `bench/` and `eval/`; raw data in [bench/results/](bench/results/). They depend on the prompts, the drafter and
-the machine's state (clocks, temperature), so read them as one machine's figures, not as guarantees.
-
-**Decode**, tok/s, speculative (hybrid drafter, the published `orig` DFlash2 weights), greedy, first 400 generated
-tokens, 4 prompts per category, prefill excluded (`bench/run_serve.sh`, repeats within ~1 tok/s):
-
-| category | tok/s |
+| | |
 |---|---|
-| think (reasoning on) | 612 |
+| GPU | an **NVIDIA RTX 5090** (32 GB, compute capability 12.0). Other GPUs are not supported. A second GPU is optional, for image input only |
+| OS | Linux (x86_64; tested on Ubuntu) |
+| Driver | NVIDIA 580 or newer (the open kernel modules, as RTX 50-series cards need) |
+| CUDA | the CUDA **13** toolkit (`nvcc`), to build; tested with 13.4 |
+| Build tools | gcc with OpenMP, make, curl |
+| Python | 3.10 or newer, with `venv` (the server's packages go into `.venv`) |
+| Disk | ~50 GB: ~38 GB of weights, plus ~11 GB the engine writes at its first start |
+| RAM | 32 GB or more recommended: an 11.5 GB part of the model stays in pinned host memory |
+
+## Quick start
+
+    git clone https://github.com/c4pt0r/jade && cd jade && ./setup.sh
+
+`setup.sh` checks the machine and tells you what is missing and how to fix it, builds `./jade`, creates `.venv` with
+the server's packages, and downloads the weights into `~/jade-data` (pinned revisions, sha256-checked, resumable). It
+is safe to run again: every step skips what is already done. `./setup.sh --check` only reports, and
+`./setup.sh --help` lists the options (`--vision`, `--service`, `--data DIR`, `--from DIR`, `--cuda DIR`).
+
+Then start the server:
+
+    ./run.sh
+
+It listens on `http://127.0.0.1:8087/v1` with the model id `Qwen4-35B-A3B`. The first start converts part of the
+weights once (a few minutes); later starts take under a minute. `curl -s http://127.0.0.1:8087/health` answers 200
+when it is ready. Try it:
+
+    curl -s http://127.0.0.1:8087/v1/chat/completions -H 'Content-Type: application/json' -d '{
+      "model": "Qwen4-35B-A3B",
+      "messages": [{"role": "user", "content": "Write a haiku about GPUs."}],
+      "reasoning_effort": "none"
+    }'
+
+### What setup downloads
+
+| | source | size |
+|---|---|---|
+| the model, Q4_K_XL GGUF in two shards | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), revision `85a5118` | 24.7 + 11.5 GB |
+| DFlash2 draft model | [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), revision `162f0a5` | 0.8 GB |
+| vision tower (`--vision` only) | the `model.visual.*` tensors of [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), revision `c93e56b`, fetched by range requests | 0.9 GB |
+
+The tokenizer and chat template ship in `ref/`. Set `HF_TOKEN` if your Hugging Face access needs one, and
+`--from DIR` to reuse weights you already have.
+
+## Use it from clients
+
+Any OpenAI-compatible client works: point it at `http://127.0.0.1:8087/v1`, model `Qwen4-35B-A3B`, any API key.
+
+**OpenAI Python SDK**
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8087/v1", api_key="local")
+stream = client.chat.completions.create(
+    model="Qwen4-35B-A3B",
+    messages=[{"role": "user", "content": "Explain Python's GIL in two sentences."}],
+    reasoning_effort="low",     # none | low | medium | high | xhigh
+    stream=True,
+)
+for chunk in stream:
+    if chunk.choices and chunk.choices[0].delta.content:
+        print(chunk.choices[0].delta.content, end="", flush=True)
+```
+
+The model's thinking streams separately, as `reasoning_content` deltas. `reasoning_effort: "none"` turns thinking off.
+
+**pi coding agent**: add a provider to `~/.pi/agent/models.json`:
+
+```json
+{
+  "providers": {
+    "jade": {
+      "baseUrl": "http://127.0.0.1:8087/v1",
+      "api": "openai-completions",
+      "apiKey": "local",
+      "compat": { "supportsDeveloperRole": false, "supportsReasoningEffort": true, "maxTokensField": "max_tokens" },
+      "models": [
+        {
+          "id": "Qwen4-35B-A3B",
+          "name": "Qwen4-35B-A3B (jade)",
+          "reasoning": true,
+          "input": ["text"],
+          "contextWindow": 262144,
+          "maxTokens": 16384,
+          "thinkingLevelMap": { "off": "none", "minimal": "low", "low": "low", "medium": "medium",
+                                "high": "high", "xhigh": "xhigh", "max": "xhigh" }
+        }
+      ]
+    }
+  }
+}
+```
+
+then `pi --model jade/Qwen4-35B-A3B`. With image input on, list `"input": ["text", "image"]`.
+
+**Others**: anything that speaks the OpenAI chat completions API (editor plugins, agent frameworks, `curl`). The
+server implements `POST /v1/chat/completions`, `GET /v1/models`, `GET /health` and Prometheus metrics at
+`GET /metrics`; [server/README.md](server/README.md) lists every request field it accepts.
+
+## Configuration
+
+`./run.sh` and the service read these from the environment:
+
+| variable | default | |
+|---|---|---|
+| `JADE_PORT` | 8087 | listen port (also `./run.sh --port`) |
+| `JADE_HOST` | 127.0.0.1 | listen address (there is no authentication; see Limitations) |
+| `JADE_DATA` | `~/jade-data` | where the weights are |
+| `QWEN4_MAX_CTX` | 262144 | context length in tokens, up to 2096128 |
+| `JADE_MODEL_ID` | `Qwen4-35B-A3B` | the model id clients use |
+| `JADE_TEMPERATURE`, `JADE_TOP_P`, `JADE_TOP_K` | 1.0, 0.95, 20 | sampling for requests that do not set it |
+| `JADE_VISION` | 0 | 1: image input on (as `./run.sh --vision`) |
+
+All user settings, with the image-input ones, are in [docs/ENV.md](docs/ENV.md).
+
+## Optional features
+
+### Image input
+
+Off by default. To accept `image_url` parts (data URLs or http(s) URLs):
+
+    ./setup.sh --vision        # adds torch and friends to .venv and the vision tower's weights (0.9 GB)
+    ./run.sh --vision
+
+The vision tower runs beside the engine, which fills the 5090: on a second GPU if there is one (50–150 ms an image on
+an RTX 3090), else on the CPU (about 1.5 s for a 500-token screenshot). Details: [docs/VISION.md](docs/VISION.md).
+
+### Long context
+
+The default context is 262144 tokens (256K). For more, set `QWEN4_MAX_CTX` before starting, up to 2096128:
+
+    QWEN4_MAX_CTX=1048576 ./run.sh
+
+Past 256K the attention cache is stored in 8 bits, past 512K in 4 bits, which costs a little precision (see
+Limitations). At 1M tokens the 5090's memory is nearly full.
+
+### Running as a service
+
+    ./setup.sh --service           # or: ./setup.sh --vision --service
+
+installs [deploy/jade.service](deploy/jade.service) as a systemd unit (with your user, paths and data directory filled
+in), enables it at boot and starts it. Follow it with `journalctl -u jade -f`; change settings with
+`sudo systemctl edit jade` or by editing the unit. The template is text only on one GPU, with commented lines for
+image input and for a locally fine-tuned draft model (`QWEN4_DF_WEIGHTS=ft`, if you have one). jade needs the whole
+5090: list any other service that uses the GPU in the unit's `Conflicts=` line.
+
+## Performance
+
+Measured on one machine (RTX 5090, driver 580, CUDA 13.4) on 2026-12-12, with the published draft model. The numbers
+depend on the prompts, the draft model and the machine's state (clocks, temperature): read them as one machine's
+figures, not guarantees. How they were measured, and the raw data: [docs/BENCHMARKING.md](docs/BENCHMARKING.md),
+[bench/results/](bench/results/).
+
+**Generation speed**, tokens/s: greedy, the first 400 generated tokens of 4 prompts per kind, prompt reading excluded.
+
+| kind of reply | tokens/s |
+|---|---|
+| reasoning (thinking on) | 612 |
 | chat | 507 |
-| edit (replies that copy the context) | 1192 |
+| edits (replies that copy from the context) | 1192 |
 
-Without speculation, plain decode runs at 334 tok/s.
+Without speculative decoding the engine generates 334 tokens/s.
 
-**Prefill**, tok/s, cold (no checkpoint reuse), through the serve path, 2 runs averaged:
+**Prompt reading**, tokens/s, with nothing cached, through the server path, 2 runs averaged:
 
-| prompt | 1K | 4K | 16K | 30K | 64K |
+| prompt length | 1K | 4K | 16K | 30K | 64K |
 |---|---|---|---|---|---|
-| tok/s | 24.9k | 35.0k | 37.2k | 36.1k | 34.5k |
+| tokens/s | 24.9k | 35.0k | 37.2k | 36.1k | 34.5k |
 
-**Time to first token** of a new pi session whose system prompt and tools are already in a shared-prefix slot: 35 ms
-(132 ms without the slot).
+**Time to first token** of a new pi session whose system prompt and tools the engine has seen before: 35 ms (132 ms
+without that cache).
 
-**Long context**, decode tok/s after a long prompt: 512–517 at 512K (int8 K/V), 490–614 at 1M (4-bit K/V). Needle
-retrieval passes at 109K, 248K, 500K and 1M (6/6 at 500K and 1M).
+**Long context**: 512–517 tokens/s generation after a 512K-token prompt, 490–614 after 1M; a fact planted in the
+prompt (a "needle") is found at 109K, 248K, 500K and 1M tokens.
 
-**Quality**: PPL 4.836 on the decode path and 4.863 on the batched prefill path, against 4.830 for the unmodified
-weights (geometric mean over code / Chinese / English texts, `eval/ppl.sh`; budget +2%).
-
-Where it started: the first working decode did 213 tok/s and prefill about 1.4k tok/s. See
-[docs/OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md) for the steps in between.
+**Quality**: perplexity 4.836 (generation path) and 4.863 (prompt path) against 4.830 for the unmodified weights, a
+geometric mean over code, Chinese and English texts.
 
 ## Limitations
 
@@ -83,120 +213,79 @@ jade is specialized on purpose, and the specialization has costs:
 - **Memory.** About 21 GB of VRAM or more for weights and buffers before the K/V cache, plus host RAM for the 11.5 GB
   PLE table, which stays in pinned (page-locked) memory.
 - **Long context trades a little quality for memory.** Past 256K the K/V cache is int8 (to 512K) and Hadamard-rotated
-  4-bit beyond; this costs some precision against bf16 K/V (PPL on the short eval texts with the format forced: bf16
-  4.826, int8 4.860, 4-bit 4.855; needle retrieval at 500K and 1M still 6/6). At 1M tokens VRAM is tight.
-- **Repeatable, but not invariant.** Greedy output repeats exactly for identical requests, but the verify window
-  width changes floating-point rounding, so a different drafter checkpoint (`orig` vs `ft`) or window policy can flip
-  a token at a near-tie and change the continuation from there.
-- **Slightly above the unmodified model's PPL:** 4.836 (decode path) and 4.863 (prefill path) against 4.830: the
-  cost of int8 activations and of the routed experts' Q4_K copies.
-- **Image input is optional** and runs the vision tower with torch on a second GPU (an RTX 3090) in the reference
-  setup.
-- **The fine-tuned drafter is not published.** The production setting (`QWEN4_DF_WEIGHTS=ft`) needs weights trained
-  locally. The public RadixArk checkpoint works, and is what the measurements above use; the fine-tuned one decodes
-  ~12.5% faster on pi sessions.
+  4-bit beyond; this costs some precision against bf16 K/V (under 1% in perplexity), though a fact planted in the
+  prompt is still found at 500K and 1M tokens in 6 of 6 trials. At 1M tokens VRAM is tight.
+- **Repeatable, but not invariant.** Greedy output repeats exactly for identical requests, but a different draft
+  model checkpoint can flip a token where two candidates are nearly tied, and change the continuation from there.
+- **Slightly below the unmodified model's quality:** perplexity 4.836 (generation path) and 4.863 (prompt path)
+  against 4.830: the cost of int8 activations and of the routed experts' Q4_K copies.
+- **Image input is optional and off by default.** The vision tower runs in torch beside the engine: on a second GPU if
+  there is one (50–150 ms an image on an RTX 3090), else on the CPU (about 1.5 s for a 500-token screenshot), since the
+  engine fills the 5090. Text never needs a second GPU.
+- **The fine-tuned draft model is not published.** A locally trained one (`QWEN4_DF_WEIGHTS=ft`) decodes ~12.5%
+  faster on pi sessions on the reference machine; the public RadixArk checkpoint works, is the default, and is what the
+  measurements above use.
 - **No authentication.** The server has no API keys or access control; it is meant for localhost.
 - **Linux and CUDA 13.x only.**
 - **Experimental, single maintainer.** Built in a few days for one machine and one workload; expect rough edges and
   breaking changes.
 
-## Quick start
+## How it works
 
-Requirements: an RTX 5090 (sm_120) with driver 580+, CUDA 13.4 at `/usr/local/cuda-13.4`, gcc with OpenMP, ample
-RAM (the 11.5 GB PLE table lives in pinned host memory; this machine has 123 GB), Python 3.12 with `tokenizers` and `jinja2` (plus `torch`
-and `Pillow` for image input).
+Every choice optimizes the latency of one session. A decode step is a chain of ~500 dependent kernels, launched so
+that each loads its weights before waiting on its predecessor, and replayed as one CUDA graph. Int8 tensor-core
+kernels make verifying 8 drafted tokens cost less than 2 plain steps (5.2 ms against 2.8 ms for one), so speculative
+decoding pays: prompt lookup drafts the edits that copy their context, and a 4-bit DFlash2 block draft model the
+rest. Prompts are read as batched tensor-core GEMMs, and checkpoints of earlier prompts (and of shared system
+prompts) mean a conversation's next turn reads only what is new. Past 256K tokens the attention cache is quantized and
+a sparse indexer picks the blocks each token attends to.
 
-    make                                   # builds ./jade (and the ./qwen4 compatibility symlink)
-    tools/download.sh                      # weights into ~/jade-data (JADE_DATA), pinned revisions, sha256-checked
-    export JADE_DATA=~/jade-data           # the default; the data directory layout is below
-    ./jade --ids 248045,846,198 -n 64      # raw ids in, text out
-    ./jade --ids @prompt.ids -n 400 --spec 15 --drafter hybrid
-    server/run.sh                          # OpenAI-compatible server on 127.0.0.1:8088 (JADE_PORT)
-    make test                              # server unit tests (no GPU)
+- [docs/DESIGN.md](docs/DESIGN.md): the design ideas, how it got here, what did not work.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): the model, decode, speculative decoding, prefill, long context, the
+  server.
+- [docs/OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md): the optimizations, with numbers.
 
-Every GPU command on this machine takes the one GPU lock: `flock /tmp/minillm-gpu.lock <cmd>` (the bench and eval
-scripts take it themselves). See [docs/BENCHMARKING.md](docs/BENCHMARKING.md).
+## Development
 
-### Weights
+Working on jade itself. The rules every change follows are in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md); the
+measurements in [docs/BENCHMARKING.md](docs/BENCHMARKING.md).
 
-`tools/download.sh` fetches everything from Hugging Face at the revisions jade was verified with and checks each file's
-sha256 (resumable; `--from DIR` reuses an existing data directory by hard links, `--no-vision` skips the tower,
-`--check` only verifies):
-
-| file | source | size |
-|---|---|---|
-| the model, two GGUF shards | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), `UD-Q4_K_XL/`, revision `85a5118` | 24.7 + 11.5 GB |
-| DFlash2 drafter | [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), revision `162f0a5` | 0.8 GB |
-| vision tower | the `model.visual.*` tensors of [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), revision `c93e56b`, cut out by range requests (`tools/fetch_vision.py`) | 0.9 GB |
-| draft vocabulary lists | shipped in `data/dflash2/` (a base list under MIT, see NOTICE; our supplement) | 0.9 MB |
-| fine-tuned drafter `model-ft.safetensors` | trained locally, not published: copy it with `--from` | 0.8 GB |
-
-Pin the GGUF revision: unsloth's later commits (2026-12-07, "Official Qwen4 MTP update") rewrote shard 1, and jade is
-verified with the earlier one. The engine writes the routed experts' Q4_K copies (`requant/`, ~11 GB) at its first
-load. The tokenizer, chat template and HF config ship in `ref/`.
-
-Data directory (`$JADE_DATA`, default `~/jade-data`; `-m DIR` overrides):
-
-    Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf   the model (unsloth UD-Q4_K_XL, two shards)
-    Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf   (shard 2 is the PLE table, kept in pinned RAM)
-    requant/                    QWEN4_QUANT cache (routed experts as Q4_K by default; written on first load)
-    dflash2/model.safetensors   DFlash2 drafter (RadixArk), the engine default
-    dflash2/model-ft.safetensors   the same, fine-tuned on the target's own outputs (production, below)
-    dflash2/extra_vocab.txt     draft vocabulary supplement
-    dflash2/qwen4-mtp.txt       the base draft vocabulary list (from data/)
-    vision/visual.safetensors   vision tower weights (image input only)
-
-## Deployment and pi
-
-Production runs as the systemd unit [deploy/jade.service](deploy/jade.service): the server on `:8087` with model id
-`Qwen4-35B-A3B`, image input on (the vision tower on the 3090), the engine on the 5090. It holds the GPU lock for its
-whole life, so benches queue behind it; stop it before measuring. Add any other service that uses the GPU to its
-`Conflicts=` line.
-
-The unit is a template (`@USER@`, `@HOME@`); install it with
-
-    sed -e "s|@USER@|$USER|g" -e "s|@HOME@|$HOME|g" deploy/jade.service | sudo tee /etc/systemd/system/jade.service
-    sudo systemctl daemon-reload && sudo systemctl enable --now jade
-
-The unit sets **`QWEN4_DF_WEIGHTS=ft`** (the fine-tuned checkpoint is trained locally and not published; without
-`<data>/dflash2/model-ft.safetensors`, remove that line and the engine uses `orig`): the DFlash2 drafter fine-tuned on the target's own greedy outputs over code,
-chat, reasoning and pi sessions. It decodes 12.5% faster on held-out pi sessions. The engine's default stays `orig`
-(RadixArk's checkpoint), so benches and the verification runs compare like for like; the drafter only changes which
-drafts are proposed, never the output distribution (though greedy output can differ at near-ties, see Limitations).
-
-pi needs no change: its default provider `qwen4-5090` already points at `http://127.0.0.1:8087/v1` with model id
-`Qwen4-35B-A3B`, and the server speaks everything pi sends (`max_tokens`, `reasoning_effort`, tool calls,
-`stream_options.include_usage`, replayed `reasoning_content`, images). Metrics are at `GET /metrics` (`jade_*`), with
-a Grafana dashboard in [deploy/grafana-jade.json](deploy/grafana-jade.json).
-
-## Layout
+**Layout**
 
     src/          the engine: host modules (jade.h lists them) and CUDA kernels
-    server/       the OpenAI-compatible HTTP server (Python): chat template, tool calls, reasoning, vision, metrics
-    bench/        decode benches (run.sh, run_serve.sh), openai_api.py (any OpenAI-compatible endpoint), results/
-    eval/         ppl.sh and its three texts
-    tools/        download.sh and fetch_vision.py (weights); reference/: the Python reference implementation
-                  (model.py, DFlash2 reference) used to validate the engine
+    server/       the OpenAI-compatible server (Python): chat template, tool calls, reasoning, vision, metrics
+    bench/        speed benches (run.sh, run_serve.sh, openai_api.py), their prompts (*.ids), results/
+    eval/         perplexity (ppl.sh) and its texts (*.ids)
+    tools/        download.sh, fetch_vision.py; reference/: the Python reference implementation the engine is
+                  validated against
     data/         small data files download.sh installs (draft vocabulary lists)
     ref/          the checkpoint's HF config, tokenizer and chat template; samples/: example server responses
-    deploy/       jade.service, Grafana dashboard, scrape config
-    docs/         DESIGN, ARCHITECTURE, VISION, ENV, BENCHMARKING, DEVELOPMENT, OPTIMIZATIONS, serve-protocol, drafters-spec
+    deploy/       jade.service (template), Grafana dashboard, scrape config
+    docs/         design, architecture, settings, benchmarking, development rules, protocols
 
-## Docs
+**Build and test**
 
-- [docs/DESIGN.md](docs/DESIGN.md): the design ideas, the day-by-day record, what did not work, limitations.
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): the model, the decode window path, speculative decoding, prefill,
-  long context, serve, the server.
-- [docs/ENV.md](docs/ENV.md): every environment variable and flag.
-- [docs/BENCHMARKING.md](docs/BENCHMARKING.md): benches, determinism checks, PPL, needles, the GPU lock.
-- [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): the rules every change follows.
-- [docs/VISION.md](docs/VISION.md): image input: the vision encoder's configuration, parameters and data path.
-- [docs/serve-protocol.md](docs/serve-protocol.md): the engine's stdin/stdout protocol.
-- [docs/OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md): the optimizations that got here, with numbers.
+    make                         # ./jade (CUDA=/usr/local/cuda-13.4 by default; make CUDA=/path to override)
+    make test                    # server unit tests against a mock engine (no GPU)
+    server/run.sh                # the bare server on :8088, without run.sh's checks
+    ./jade --help-dev            # the engine's developer modes
 
-## Rename
+**The `.ids` files** in `bench/` and `eval/` are pre-tokenized prompts: comma-separated token ids, fed to the engine
+with `./jade --ids @file`. Benches and perplexity runs use them so their results do not depend on the tokenizer or
+the chat template. Users never need them.
 
-Since the rename from minillm: the binary is `jade` (`qwen4` remains as a symlink), the data directory defaults to
-`~/jade-data` (`JADE_DATA`), the server's settings are `JADE_*` and its metrics `jade_*`. The server still accepts
-the old `MINILLM_*` names for one release, with a warning in its log; they will be removed in the next one. The
-engine's `QWEN4_*` variables keep their names: they describe the model, not the project.
+**Checks** (each takes the GPU lock, `/tmp/minillm-gpu.lock`; stop the service first, as it holds the GPU):
+
+    bench/run_serve.sh           # decode speed: tokens/s per kind of reply
+    eval/ppl.sh                  # perplexity, budget +2% over the unmodified weights
+    # determinism: two runs of the same prompt must give bit-identical logits (docs/BENCHMARKING.md)
+
+Every setting, including the A/B switches and profiling modes, is in [docs/ENV.md](docs/ENV.md); the engine's
+stdin/stdout protocol in [docs/serve-protocol.md](docs/serve-protocol.md); the data directory's layout in
+[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
+
+## License and credits
+
+MIT, see [LICENSE](LICENSE). Third-party code and data, and their licenses, are listed in [NOTICE](NOTICE) and
+[data/README.md](data/README.md); the server's credits are in [server/README.md](server/README.md#credits). The model
+weights are Qwen's Qwen4-35B-A3B (quantized by unsloth) and RadixArk's DFlash2 draft model, under their own licenses.

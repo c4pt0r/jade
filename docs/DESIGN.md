@@ -204,9 +204,9 @@ latency, not an oversight, but they matter when deciding whether jade fits a use
   the rest of a greedy reply. The output distribution itself is exact.
 - **PPL slightly above the unmodified model:** 4.836 on the decode path and 4.863 on the batched prefill path, against
   4.830 (budget +2%), from int8 activations and the routed experts' Q4_K copies.
-- **Image input is optional.** It needs torch and runs the vision tower outside the engine, on a second GPU (an RTX
-  3090) in the reference setup; see VISION.md.
-- **The fine-tuned drafter is not published.** Production runs `QWEN4_DF_WEIGHTS=ft`, trained locally on the target's
+- **Image input is optional.** It needs torch and runs the vision tower outside the engine: on a second GPU if there
+  is one (an RTX 3090 in the reference setup), else on the CPU (~1.5 s for a 500-token screenshot); see VISION.md.
+- **The fine-tuned drafter is not published.** The reference machine runs `QWEN4_DF_WEIGHTS=ft`, trained locally on the target's
   own outputs (+12.5% on pi sessions); everyone else uses RadixArk's public checkpoint, which the published
   measurements also use.
 - **No authentication.** The server has no API keys, TLS or rate limits and binds to 127.0.0.1 by default; put it

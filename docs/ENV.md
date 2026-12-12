@@ -1,16 +1,39 @@
-# Environment variables and flags
+# Settings
+
+Everything is set through environment variables (`./run.sh` and the systemd unit pass them on). The first section is
+what you need to run jade; the second is for working on jade itself.
+
+## User settings
+
+| variable | default | meaning |
+|---|---|---|
+| `JADE_DATA` | `~/jade-data` | where the weights are (and the engine's `requant/` cache, written at first start) |
+| `JADE_PORT` | 8087 with `./run.sh` and the unit (8088 for `server/run.sh`) | listen port (`./run.sh --port`) |
+| `JADE_HOST` | `127.0.0.1` | listen address. The server has no authentication: keep it on localhost or put it behind something that has |
+| `JADE_MODEL_ID` | `Qwen4-35B-A3B` | the model id `/v1/models` lists and responses carry |
+| `QWEN4_MAX_CTX` | 262144 | context length in tokens, 4096 .. 2096128 (rounded up to 1024). Sizes the caches at start; past 256K the K/V cache is stored in 8 bits, past 512K in 4 bits (see the README's Limitations) |
+| `JADE_TEMPERATURE`, `JADE_TOP_P`, `JADE_TOP_K` | 1.0 / 0.95 / 20 | sampling for requests that do not set it (the model's generation_config.json) |
+| `JADE_READY_TIMEOUT` | 600 | seconds a request waits for a loading engine before failing |
+| `JADE_VISION` | 0 | 1: image input on (`./run.sh --vision`; needs `./setup.sh --vision`) |
+| `JADE_VISION_DEVICE` | the last CUDA device if the server sees two or more, else `cpu` | where the vision tower runs, as a torch device (`cuda:1`, `cpu`) |
+| `JADE_IMAGE_MAX_PIXELS` | 16777216 | resize budget for images; lower it to spend fewer prompt tokens on big ones (tokens ≈ pixels / 1024) |
+| `QWEN4_DF_WEIGHTS` | `orig` | the DFlash2 drafter checkpoint: `orig` (the published one), `ft` (`<data>/dflash2/model-ft.safetensors`, a locally fine-tuned one, if you have it) or a path. It changes speed, not the output distribution |
+
+The other image-input settings are in [VISION.md](VISION.md).
+
+# Developer and benchmark settings
+
+Everything below is for working on jade: benches, quality checks, A/B switches and debugging. Defaults are what the
+server runs, unless a row says otherwise. Rows marked *A/B* switch a fast path off to compare against the slower one;
+rows marked *debug* or *tool* are off the serving path.
 
 Three groups:
 
-- `JADE_*`: the project (data directory) and the server. The server also accepts the old `MINILLM_*` names (see
-  "Deprecated names").
+- `JADE_*`: the project and the server. The server also accepts the old `MINILLM_*` names (see "Deprecated names").
 - `QWEN4_*`: the engine. They describe the model and its kernels, so they keep their names.
-- Flags of the `jade` binary.
+- Flags of the `jade` binary (`jade --help-dev`).
 
-Defaults are what production runs, unless a row says otherwise. Rows marked *A/B* switch a fast path off to compare
-against the slower one; rows marked *debug* or *tool* are off the production path.
-
-## Engine flags
+## Engine flags (`jade --help-dev`)
 
 | flag | meaning |
 |---|---|
@@ -29,7 +52,6 @@ against the slower one; rows marked *debug* or *tool* are off the production pat
 
 | variable | default | meaning |
 |---|---|---|
-| `JADE_DATA` | `~/jade-data` | data directory: GGUF shards, `requant/`, `dflash2/`, `vision/` (engine and vision tower) |
 | `JADE_BIN` | `../jade` | the binary `bench/*.sh` and `eval/ppl.sh` run (`QWEN4_BIN` is accepted too) |
 | `GPU_LOCKED` | unset | set by the bench / eval scripts once they hold `/tmp/minillm-gpu.lock`, so nested scripts do not wait on themselves |
 
@@ -37,7 +59,6 @@ against the slower one; rows marked *debug* or *tool* are off the production pat
 
 | variable | default | meaning |
 |---|---|---|
-| `QWEN4_MAX_CTX` | 262144 | context limit, rounded up to 1024, 4096 .. 2096128; sizes every cache at load |
 | `QWEN4_KV` | by context | K/V cache format: `bf16` (default to 256K), `int8` (to 512K), `q4` (4-bit, Hadamard-rotated, beyond) |
 | `QWEN4_QUANT` | `exp=q4k,rt=q8` | weight precision overrides per group, `group=type,...`; groups `dn attn hcd hcu sh exp lm` take `q4k q5k q6k`, `rt` (router) takes `bf16` or `q8`; `""` keeps the file's types. Requantized matrices are cached in `<data>/requant/` |
 | `QWEN4_FP32` | unset | fp32 activations everywhere instead of int8 (A/B; slow) |
@@ -48,7 +69,7 @@ against the slower one; rows marked *debug* or *tool* are off the production pat
 
 | variable | default | meaning |
 |---|---|---|
-| `QWEN4_DF_WEIGHTS` | `orig` | DFlash2 checkpoint: `orig` = `<data>/dflash2/model.safetensors` (RadixArk's), `ft` = `<data>/dflash2/model-ft.safetensors` (fine-tuned on the target's own outputs over code, chat, reasoning and pi sessions), or a path. **Production (`deploy/jade.service`) sets `ft`**: +12.5% decode on held-out pi sessions. The default stays `orig` so benches compare like for like; the drafter never changes the output distribution (greedy output can still differ at near-ties: different windows round differently) |
+| `QWEN4_DF_WEIGHTS` | `orig` | see User settings. The default stays `orig` so benches compare like for like; greedy output can differ between checkpoints at near-ties (different windows round differently) |
 | `QWEN4_DF_VOCAB` | see right | the base draft vocabulary list; default `<data>/dflash2/qwen4-mtp.txt` (installed from `data/`); none: the full vocabulary |
 | `QWEN4_DF_FULLVOCAB` | unset | draft over the full vocabulary (A/B; slower) |
 | `QWEN4_DF_Q` | `q4d` | precision of the draft block's MLP matrices: `q4d` (4-bit, `k_df_gemv4`) or `q8`; `q4k`/`q5k`/`q6k` requantize every drafter matrix (A/B) |
@@ -111,42 +132,38 @@ Removed in jade (they were off by default and superseded): `QWEN4_MOEK` / `QWEN4
 slower a window), `QWEN4_NOXREG` / `QWEN4_XR_MIN` (the register-activation GEMV, disabled), `QWEN4_ATT_REF` (the old
 attention kernel), `QWEN4_NG_LOG`, `QWEN4_NOFDOWN` (use `QWEN4_NOFUSE`), `QWEN4_DF_NOFUSE`, `QWEN4_DF_DEBUG`.
 
-## Server
+## Server: the other settings
 
 The server reads `JADE_<NAME>`, else the deprecated `MINILLM_<NAME>`. The engine's `QWEN4_*` variables pass through
-to the engine process.
+to the engine process. The server settings not listed here are in User settings above.
 
 | variable | default | meaning |
 |---|---|---|
-| `JADE_HOST` | `127.0.0.1` | listen address |
-| `JADE_PORT` | 8088 (8087 in the unit) | listen port |
-| `JADE_MODEL_ID` | `Qwen4-35B-A3B` | the model id `/v1/models` lists and responses carry |
 | `JADE_ENGINE_CMD` | `$JADE_ROOT/jade --serve` | the engine command line (shell-quoted) |
 | `JADE_ROOT` | the tree the server lives in | where the default engine binary and `.venv` are |
 | `JADE_PYTHON` | `$JADE_ROOT/.venv/bin/python`, else `python3` | the interpreter `server/run.sh` uses |
-| `JADE_READY_TIMEOUT` | 600 | seconds to wait for the engine's `R ready` |
 | `JADE_REF` | `<root>/ref` | the chat template, tokenizer and generation config |
-| `JADE_TEMPERATURE`, `JADE_TOP_P`, `JADE_TOP_K` | generation_config.json (1.0 / 0.95 / 20) | sampling a request leaves out |
-| `JADE_VISION` | 0 | 1: load the vision tower, accept image parts (docs/VISION.md explains every vision setting) |
-| `JADE_VISION_DEVICE` | the last CUDA device | torch device of the tower |
 | `JADE_VISION_WEIGHTS` | `$JADE_DATA/vision/visual.safetensors` | tower weights |
 | `JADE_VISION_DTYPE` | `bf16` | `bf16` (as the reference) or `fp32` |
 | `JADE_VISION_CACHE_MB` | 1024 | cache of encoded images, by content |
 | `JADE_VISION_TMP` | `/dev/shm` | where image-row files for the engine go |
 | `JADE_IMAGE_MAX_BYTES` | 32 MiB | largest encoded image accepted |
-| `JADE_IMAGE_MAX_PIXELS` | the processor's | largest image before resizing |
 
 The test engine (`server/mock_engine.py`) reads `MOCK_CTX`, `MOCK_PASS`, `MOCK_PASS_MS`, `MOCK_LOAD_MS`, `MOCK_LOG`,
 `MOCK_DIE_ON`.
 
 ## Deprecated names
 
-Accepted for one release, with a warning in the server log the first time each is read; remove them from unit files
+jade was called minillm while it was being built. Since the rename the binary is `jade` (`qwen4` remains as a
+symlink), the data directory defaults to `~/jade-data` (`JADE_DATA`), the server's settings are `JADE_*` and its
+metrics `jade_*`. The engine's `QWEN4_*` variables keep their names: they describe the model, not the project.
+
+The old names are accepted for one release, with a warning in the server log the first time each is read; remove them from unit files
 and profiles now:
 
 | old | new |
 |---|---|
-| `MINILLM_<NAME>` (every server setting above) | `JADE_<NAME>` |
+| `MINILLM_<NAME>` (every `JADE_*` server setting) | `JADE_<NAME>` |
 | `MINILLM_ROOT` (`server/run.sh`) | `JADE_ROOT` |
 | `QWEN4_BIN` (bench and eval scripts) | `JADE_BIN` |
 | metrics `minillm_*` | `jade_*` (no alias: switch the dashboard and scrape job to `jade_*` when upgrading) |

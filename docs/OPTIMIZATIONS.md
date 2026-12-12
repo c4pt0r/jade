@@ -104,7 +104,7 @@ checkpoint reuse · image input (optional) · /metrics + Grafana.
 - **Prefix reuse**: 4 checkpoint slots; a checkpoint is reused only while the attention cache still holds its tokens.
   Later turns of a pi conversation prefill only what is new. (Later: shared-prefix slots for the system prompt and
   tools; a new pi session's first-turn TTFT 132 → 35 ms.)
-- **Image input**: the vision encoder runs on the 3090; image tokens take M-RoPE positions; the image content hash is
+- **Image input** (optional): the vision encoder runs on a second GPU (the 3090 here) or the CPU; image tokens take M-RoPE positions; the image content hash is
   part of the cache key.
 - **Deployment**: a systemd service on :8087 (now `jade.service`), with the model id pi already uses, so pi needs no
   configuration change.

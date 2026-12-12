@@ -1,9 +1,11 @@
 # jade server
 
-An OpenAI-compatible HTTP server for the jade engine (`jade --serve`), pi's endpoint. It is plain Python (stdlib HTTP
-server, `jinja2` and `tokenizers`; `torch` and `Pillow` for image input) from `$JADE_ROOT/.venv`.
+An OpenAI-compatible HTTP server for the jade engine (`jade --serve`). It is plain Python (stdlib HTTP server,
+`jinja2` and `tokenizers`; `torch`, `safetensors`, `Pillow` and `numpy` for the optional image input) from
+`$JADE_ROOT/.venv`, which `../setup.sh` creates (`../requirements.txt`, `../requirements-vision.txt`).
 
-    ./run.sh                     # 127.0.0.1:8088, engine $JADE_ROOT/jade --serve
+    ../run.sh                    # what users run: 127.0.0.1:8087, checks the setup first (--vision for images)
+    ./run.sh                     # the bare server: 127.0.0.1:8088, engine $JADE_ROOT/jade --serve
 
 ## API
 - `POST /v1/chat/completions`, streaming (SSE) or not.
@@ -34,8 +36,8 @@ server, `jinja2` and `tokenizers`; `torch` and `Pillow` for image input) from `$
 - `GET /health`: 200 with `max_ctx` and the queue length when the engine is up, else 503 (loading, or the
   engine's last exit).
 
-For pi, the provider is the `qwen4-5090` one with `baseUrl: http://127.0.0.1:8087/v1` (the production unit's port) and
-model id `Qwen4-35B-A3B`. pi sends `max_tokens`, `reasoning_effort` (through its `thinkingLevelMap`),
+For pi, a provider with `api: openai-completions`, `baseUrl: http://127.0.0.1:8087/v1` and model id `Qwen4-35B-A3B`
+(the README has the full entry). pi sends `max_tokens`, `reasoning_effort` (through its `thinkingLevelMap`),
 `stream_options.include_usage` and replays `reasoning_content`, all handled above.
 
 ## How it works
@@ -80,11 +82,12 @@ model id `Qwen4-35B-A3B`. pi sends `max_tokens`, `reasoning_effort` (through its
 ## Image input (optional)
 The full configuration and the encoder's parameters: ../docs/VISION.md.
 
-Off by default: the server then loads no vision weights, never touches the second GPU, and image parts are a 400.
-`JADE_VISION=1` (or `--vision`) turns it on:
+Off by default: the server then loads no vision weights and no torch, and image parts are a 400. `JADE_VISION=1` (or
+`--vision`; `../run.sh --vision`) turns it on. The tower runs on a second GPU if the server sees one (50–150 ms an
+image on an RTX 3090), else on the CPU (about 1.5 s for a 500-token screenshot); text never needs a second GPU.
 - `image_url` parts (`{"type": "image_url", "image_url": {"url": ...}}`; also `input_image` and `image`) in any
   message, as `data:image/...;base64,` URLs (PNG, JPEG, WebP, GIF, ...) or http(s) URLs fetched by the server.
-- `vision.py` is the vision tower (HF's Qwen4MoeVisionModel, checked against it) in PyTorch on its own GPU, with the
+- `vision.py` is the vision tower (HF's Qwen4MoeVisionModel, checked against it) in PyTorch, with the
   official preprocessing: the image resized to multiples of 32 between 65536 and 16777216 pixels, one prompt token
   per 32x32 pixels. A 1280x720 screenshot is 880 tokens, a 4K one 8160.
 - The template writes `<|vision_start|><|image_pad|><|vision_end|>` per image; the server expands the pad to the
@@ -98,7 +101,7 @@ Off by default: the server then loads no vision weights, never touches the secon
 | variable | default | |
 |---|---|---|
 | `JADE_VISION` | 0 | 1: image input on |
-| `JADE_VISION_DEVICE` | the last CUDA device | torch numbering (fastest first: with a 5090 and a 3090, `cuda:1` is the 3090) |
+| `JADE_VISION_DEVICE` | the last CUDA device with two or more, else `cpu` | torch numbering (fastest first: with a 5090 and a 3090, `cuda:1` is the 3090) |
 | `JADE_VISION_WEIGHTS` | `$JADE_DATA/vision/visual.safetensors` | |
 | `JADE_VISION_DTYPE` | bf16 | as the reference runs; `fp32` is closer to exact and 4-6x slower |
 | `JADE_IMAGE_MAX_PIXELS` | 16777216 | the processor's longest_edge; lower it to spend fewer tokens on big images |
@@ -108,7 +111,7 @@ Off by default: the server then loads no vision weights, never touches the secon
 ## Settings (environment)
 | variable | default | |
 |---|---|---|
-| `JADE_HOST`, `JADE_PORT` | 127.0.0.1, 8088 | also `--host`, `--port` |
+| `JADE_HOST`, `JADE_PORT` | 127.0.0.1, 8088 (8087 with `../run.sh` and the unit) | also `--host`, `--port` |
 | `JADE_ENGINE_CMD` | `$JADE_ROOT/jade --serve` | shell-quoted command line |
 | `JADE_ROOT` | the parent of this directory | |
 | `JADE_PYTHON` | `$JADE_ROOT/.venv/bin/python`, else `python3` | the interpreter `run.sh` uses |

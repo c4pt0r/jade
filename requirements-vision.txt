@@ -1,0 +1,7 @@
+# Optional image input (JADE_VISION=1, ./setup.sh --vision): the vision tower runs in PyTorch beside the engine,
+# on a second GPU if there is one, else on the CPU. torch 2.7 is the first release with RTX 50-series (sm_120) wheels.
+-r requirements.txt
+torch>=2.7
+safetensors>=0.4
+pillow>=10.0
+numpy>=1.26

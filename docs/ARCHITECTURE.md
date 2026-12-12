@@ -173,7 +173,7 @@ Plain Python (stdlib HTTP server, `tokenizers`, `jinja2`; `torch` for vision). `
   by the tools' schemas.
 - `engine.py`: one child process (`JADE_ENGINE_CMD`), a FIFO of requests, cancel on client disconnect or stop string,
   restart with backoff if the engine dies.
-- `vision.py`: the Qwen4 vision tower in PyTorch on the second GPU; its rows go to the engine in an image file
+- `vision.py`: the Qwen4 vision tower in PyTorch, optional, on a second GPU if there is one, else the CPU; its rows go to the engine in an image file
   (docs/VISION.md has its configuration and parameters).
 - `metrics.py`: Prometheus text at `GET /metrics` (`jade_*`).
 - `config.py`: settings from `JADE_*`, with `MINILLM_*` accepted as deprecated fallbacks.

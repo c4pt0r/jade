@@ -205,11 +205,12 @@ class VisionTower:
 
 
 def pick_device() -> str:
-    """JADE_VISION_DEVICE, else the last CUDA device (torch orders the fastest first, so with two GPUs the engine has
-    cuda:0 and the tower the other one), else the CPU. Only the chosen device gets a CUDA context."""
+    """JADE_VISION_DEVICE, else the last CUDA device when there are two or more (torch orders the fastest first, so the
+    engine has cuda:0 and the tower another card), else the CPU: with a single GPU the engine fills it, and the tower
+    would not fit beside it. Only the chosen device gets a CUDA context."""
     if env("VISION_DEVICE"):
         return env("VISION_DEVICE")
-    if not torch.cuda.is_available():
+    if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
         return "cpu"
     return f"cuda:{torch.cuda.device_count() - 1}"
 

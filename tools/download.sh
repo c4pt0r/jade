@@ -12,9 +12,9 @@
 #   unsloth/Qwen4-35B-A3B-GGUF      UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-0000{1,2}-of-00002.gguf
 #   RadixArk/Qwen4-35B-A3B-Dflash2  model.safetensors (+ config.json, LICENSE, README.md)
 #   Qwen/Qwen4-35B-A3B              the model.visual.* tensors only, by range requests (tools/fetch_vision.py)
-# Shipped in this tree (data/): the draft vocabulary lists. Not downloadable: dflash2/model-ft.safetensors, the
-# drafter fine-tuned locally (production uses it, QWEN4_DF_WEIGHTS=ft); --from copies it, else it is reported
-# missing and the engine's default drafter (orig) still works.
+# Shipped in this tree (data/): the draft vocabulary lists. Optional and not downloadable:
+# dflash2/model-ft.safetensors, a drafter fine-tuned locally (QWEN4_DF_WEIGHTS=ft); --from copies it if the source has
+# it, else it is reported as absent and the engine's default drafter (orig) is used.
 # Resumable: partial downloads continue where they stopped (curl -C -).
 set -euo pipefail
 
@@ -37,7 +37,7 @@ done
 GGUF_REPO=unsloth/Qwen4-35B-A3B-GGUF GGUF_REV=85a51187d937d87d799be9a10fa30732ee31432c
 DF_REPO=RadixArk/Qwen4-35B-A3B-Dflash2 DF_REV=162f0a55c9d0649a91eaf7d4514df15f6c5c95c8
 
-# path in DATA | sha256 | url ("" = not downloadable)
+# path in DATA | sha256 | url ("" = fetched another way or not downloadable; "optional" = local only, never required)
 FILES=(
   "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf|c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8|$HF/$GGUF_REPO/resolve/$GGUF_REV/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
   "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf|419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4|$HF/$GGUF_REPO/resolve/$GGUF_REV/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
@@ -45,7 +45,7 @@ FILES=(
   "dflash2/config.json||$HF/$DF_REPO/resolve/$DF_REV/config.json"
   "dflash2/LICENSE||$HF/$DF_REPO/resolve/$DF_REV/LICENSE"
   "dflash2/README.md||$HF/$DF_REPO/resolve/$DF_REV/README.md"
-  "dflash2/model-ft.safetensors|77f6f460ddcbf7d6ac125bc7a1d8ec84bbd44d503e10c576a0b07e45093cc139|"
+  "dflash2/model-ft.safetensors|77f6f460ddcbf7d6ac125bc7a1d8ec84bbd44d503e10c576a0b07e45093cc139|optional"
 )
 VIS="vision/visual.safetensors|07622263cb935bd05f45e54f5d212708c59896ee83382f30b1bbbd9947590b7f|"
 
@@ -64,6 +64,9 @@ ok() {   # file sha256: verified (an empty sha only needs the file)
 fetch() {   # rel sha url
     local rel=$1 sha=$2 url=$3 dst="$DATA/$1"
     if ok "$dst" "$sha"; then echo "ok       $rel"; return; fi
+    if [ "$url" = optional ] && [ ! -e "$dst" ] && ! { [ -n "$FROM" ] && [ -s "$FROM/$rel" ]; }; then
+        echo "absent   $rel (optional)"; return
+    fi
     if [ $CHECK = 1 ]; then
         [ -e "$dst" ] && echo "BAD      $rel (sha256 mismatch)" || echo "MISSING  $rel"
         missing=1; return
@@ -73,7 +76,7 @@ fetch() {   # rel sha url
         ln -f "$FROM/$rel" "$dst" 2>/dev/null || cp "$FROM/$rel" "$dst"
         echo "linked   $rel (from $FROM)"; return
     fi
-    if [ -z "$url" ]; then
+    if [ -z "$url" ] || [ "$url" = optional ]; then
         if [ "$rel" = vision/visual.safetensors ]; then
             python3 -I "$ROOT/tools/fetch_vision.py" --out "$dst"
             echo "fetched  $rel"; return

@@ -1,5 +1,10 @@
 # Benchmarking and checks
 
+Developer material: none of this is needed to run jade. The engine's developer modes are listed by
+`./jade --help-dev`; the settings below are in docs/ENV.md, "Developer and benchmark settings". The prompts are
+pre-tokenized `.ids` files (comma-separated token ids, `--ids @file`), so results do not depend on the tokenizer or
+the chat template.
+
 ## The GPU lock
 
 There is one 5090 and many things that want it. Every GPU command takes the lock:
