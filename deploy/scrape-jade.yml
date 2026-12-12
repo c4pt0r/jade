@@ -1,0 +1,6 @@
+# VictoriaMetrics scrape job for jade (replaces the "minillm" job in ~/gpu-monitor/scrape.yml). The server serves
+# Prometheus text at GET /metrics on its HTTP port; every metric is named jade_*.
+  - job_name: jade
+    scrape_interval: 5s
+    static_configs:
+      - targets: ["127.0.0.1:8087"]

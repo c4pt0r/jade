@@ -1,0 +1,12 @@
+# build output
+/build/
+/jade
+/qwen4
+*.o
+# python
+.venv/
+__pycache__/
+*.pyc
+# local run artefacts
+*.log
+/tmp/

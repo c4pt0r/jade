@@ -1,0 +1,25 @@
+# jade refactor verification, 2026-12-12: reference = minillm c/ build of 2026-12-12 14:51:01 sources (rebuilt in /tmp/jade-ref/c), new = ~/jade/jade
+# runs: --dump on /tmp/pf/p16k.ids x2 each; bench prompts (12) via --serve; /tmp/lc/chat_512k.ids at QWEN4_MAX_CTX=1048576; eval/ppl.sh
+start Sat Dec 12 03:01:10 PM PST 2026
+1e6fcf2cd3e763778d9d298b0975f078  /tmp/jade-verify/lg_new1.bin
+1e6fcf2cd3e763778d9d298b0975f078  /tmp/jade-verify/lg_new2.bin
+1e6fcf2cd3e763778d9d298b0975f078  /tmp/jade-verify/lg_ref1.bin
+1e6fcf2cd3e763778d9d298b0975f078  /tmp/jade-verify/lg_ref2.bin
+e0b109931957b724c48a9db9804324f0  serve ref T lines
+e0b109931957b724c48a9db9804324f0  serve new T lines
+18a9eaf21fa83369d82913a8c79fa793  512K ref T lines
+E id=1 reason=length reused=0 prompt=523274 prefill_ms=20423.7 gen=256 gen_ms=486.4
+18a9eaf21fa83369d82913a8c79fa793  512K new T lines
+E id=1 reason=length reused=0 prompt=523274 prefill_ms=20542.0 gen=256 gen_ms=488.1
+== ppl ref
+code  1.9057
+zh    5.4986
+en    10.7293
+mean  4.82643
+== ppl new
+code  1.9057
+zh    5.4986
+en    10.7293
+mean  4.82643
+done Sat Dec 12 03:05:33 PM PST 2026
+# final build vs the verified build: all 503 sm_120 kernel .text sections identical; host .text identical except 20 __LINE__ immediates of CK() error messages

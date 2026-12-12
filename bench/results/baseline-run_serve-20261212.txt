@@ -1,0 +1,4 @@
+# main baseline for bench/run_serve.sh (2026-12-12 12:20:54, main incl. syscache; deterministic, repeat within ~1 tok/s)
+think   612.2 tok/s  (1600 tokens)
+chat    507.0 tok/s  (1369 tokens)
+edit   1191.8 tok/s  (1600 tokens)

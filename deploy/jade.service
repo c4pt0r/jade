@@ -1,0 +1,26 @@
+[Unit]
+# Template: install with
+#   sed -e "s|@USER@|$USER|g" -e "s|@HOME@|$HOME|g" deploy/jade.service | sudo tee /etc/systemd/system/jade.service
+Description=jade: Qwen4-35B-A3B OpenAI-compatible server on the RTX 5090, :8087
+After=network.target
+# jade needs the whole 5090: list here any other service that uses the GPU, e.g. Conflicts=other-llm.service
+
+[Service]
+User=@USER@
+WorkingDirectory=@HOME@/jade/server
+# The engine sees only the 5090; the server (vision tower) sees both GPUs and puts the tower on the 3090.
+Environment=CUDA_VISIBLE_DEVICES=0,1 JADE_PORT=8087 JADE_MODEL_ID=Qwen4-35B-A3B JADE_VISION=1 JADE_VISION_DEVICE=cuda:1
+Environment=JADE_DATA=@HOME@/jade-data
+# Production drafter: the DFlash2 checkpoint fine-tuned on the target's own outputs (+12.5% decode on held-out pi
+# sessions). The engine's default stays orig so that benches compare like for like.
+Environment=QWEN4_DF_WEIGHTS=ft
+# (model-ft.safetensors is trained locally and not published: without it, drop the line above to use orig)
+Environment="JADE_ENGINE_CMD=env CUDA_VISIBLE_DEVICES=0 @HOME@/jade/jade --serve"
+# The service holds the one GPU lock for its whole life: benches and experiments queue behind it.
+ExecStart=/usr/bin/flock /tmp/minillm-gpu.lock @HOME@/jade/server/run.sh
+Restart=on-failure
+RestartSec=5
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

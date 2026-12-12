@@ -1,0 +1,8 @@
+jade
+Copyright (c) 2026 c4pt0r, MIT License (see LICENSE).
+
+Third-party parts keep their own licenses:
+- server/: parser and response code derived from Basalt (MIT, Jesús Gulfo) and
+  Qwen's chat encoder (Apache-2.0), credited in the file headers.
+- data/dflash2/: Basalt's draft vocabulary list (MIT, license file alongside).
+- ref/: the Qwen4 tokenizer, chat template and configs (Apache-2.0, Qwen).

@@ -1,0 +1,5 @@
+rt=bf16 code  1.8965 zh    5.4880 en    10.8254 mean  4.82988 
+exp=q4k code  1.9011 zh    5.5202 en    10.8434 mean  4.84590 
+lm=q5k code  1.8982 zh    5.5013 en    10.8467 mean  4.83839 
+lm=q4k code  1.9037 zh    5.5232 en    10.9330 mean  4.86231 
+dn=q4k,attn=q5k,hcd=q4k,sh=q5k code  1.9101 zh    5.5810 en    10.9315 mean  4.88445 

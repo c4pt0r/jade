@@ -1,0 +1,8 @@
+dn=q5k code  1.9046 zh    5.5407 en    10.8778 mean  4.86000 
+dn=q4k code  1.9107 zh    5.5519 en    10.7804 mean  4.85388 
+attn=q5k code  1.8972 zh    5.5239 en    10.8769 mean  4.84865 
+attn=q4k code  1.9123 zh    5.5933 en    10.9523 mean  4.89301 
+hcd=q5k code  1.8972 zh    5.4998 en    10.8249 mean  4.83386 
+hcd=q4k code  1.8994 zh    5.5141 en    10.7726 mean  4.83211 
+hcu=q5k code  1.9147 zh    5.4987 en    10.8112 mean  4.84631 
+hcu=q4k code  1.9607 zh    5.5696 en    11.0809 mean  4.94618 

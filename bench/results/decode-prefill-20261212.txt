@@ -1,0 +1,15 @@
+# jade decode (bench/run.sh, 3 runs) and cold prefill (--serve, max=1, 2 runs per length), 2026-12-12, RTX 5090
+# (the engine was still called minillm when this was recorded)
+jade decode: think 595.9  chat 498.6  edit 1153.0  
+jade decode: think 626.2  chat 498.0  edit 1154.1  
+jade decode: think 614.0  chat 508.8  edit 1152.2  
+jade prefill p1k: E id=1 reason=length reused=0 prompt=1024 prefill_ms=41.2 gen=1 gen_ms=4.5
+jade prefill p1k: E id=1 reason=length reused=0 prompt=1024 prefill_ms=41.2 gen=1 gen_ms=4.5
+jade prefill p4k: E id=1 reason=length reused=0 prompt=4096 prefill_ms=116.8 gen=1 gen_ms=4.7
+jade prefill p4k: E id=1 reason=length reused=0 prompt=4096 prefill_ms=117.0 gen=1 gen_ms=5.0
+jade prefill p16k: E id=1 reason=length reused=0 prompt=16384 prefill_ms=440.1 gen=1 gen_ms=4.4
+jade prefill p16k: E id=1 reason=length reused=0 prompt=16384 prefill_ms=440.3 gen=1 gen_ms=4.5
+jade prefill p30k: E id=1 reason=length reused=0 prompt=30000 prefill_ms=831.3 gen=1 gen_ms=4.6
+jade prefill p30k: E id=1 reason=length reused=0 prompt=30000 prefill_ms=831.1 gen=1 gen_ms=4.7
+jade prefill p64k: E id=1 reason=length reused=0 prompt=65536 prefill_ms=1900.1 gen=1 gen_ms=4.7
+jade prefill p64k: E id=1 reason=length reused=0 prompt=65536 prefill_ms=1903.5 gen=1 gen_ms=4.8
