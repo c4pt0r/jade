@@ -320,7 +320,7 @@ void serve(Model *m, int spec, int use_df) {
             for (int i = 0; i < na; i++) printf(i ? ",%d" : " %d", acc_[i]);
             printf("\n");
             fflush(stdout);
-            nkeep = a + 1;
+            nkeep = stop || emitted >= n_gen ? na : a + 1;
             for (int i = 0; i < nkeep; i++) kv[m->host_pos + i] = win[i];   // the window's kept rows are in the cache
             kv_n = m->host_pos + nkeep;
             m->host_pos += nkeep;
@@ -328,6 +328,24 @@ void serve(Model *m, int spec, int use_df) {
             if (stop) { reason = "stop"; break; }
         }
         double t2 = now();
+        if (nkeep > 0 && kv_n > np) {   // commit the last window's emitted rows and checkpoint the post-decode state
+            CK(cudaMemcpyAsync(m->nkeep, &nkeep, 4, cudaMemcpyHostToDevice, m->st));
+            commit(m, 0);
+            kv_at[kv_n] = chain = srv_chain(chain, -kv_n);
+            int post = -1;
+            for (int k = 0; k < SRV_SLOTS; k++)
+                if (k != dst && (post < 0 || slot[k].used < slot[post].used)) post = k;
+            if (post >= 0) {
+                slot[post].n = kv_n;
+                slot[post].at = chain;
+                srv_copy(m, &slot[post], 1);
+                CK(cudaStreamSynchronize(m->st));
+                memcpy(slot[post].tok, kv, (size_t)kv_n * 4);
+                slot[post].nimg = kv_nimg;
+                memcpy(slot[post].ihash, kv_ihash, (size_t)kv_nimg * 8);
+                slot[post].used = ++clock_;
+            }
+        }
         printf("E id=%lu reason=%s reused=%d prompt=%d prefill_ms=%.1f gen=%d gen_ms=%.1f\n", id, reason, reuse, np, (t1 - t0) * 1e3,
                emitted, (t2 - t1) * 1e3);
         fflush(stdout);
