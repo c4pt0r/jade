@@ -183,7 +183,7 @@ figures, not guarantees. How they were measured, and the raw data: [docs/BENCHMA
 
 Without speculative decoding the engine generates 334 tokens/s.
 
-**Prompt reading**, tokens/s, with nothing cached, through the server path, 2 runs averaged:
+**Prefill** (reading the prompt), tokens/s, with nothing cached, through the server path, 2 runs averaged:
 
 | prompt length | 1K | 4K | 16K | 30K | 64K |
 |---|---|---|---|---|---|
@@ -192,8 +192,14 @@ Without speculative decoding the engine generates 334 tokens/s.
 **Time to first token** of a new pi session whose system prompt and tools the engine has seen before: 35 ms (132 ms
 without that cache).
 
-**Long context**: 512–517 tokens/s generation after a 512K-token prompt, 490–614 after 1M; a fact planted in the
-prompt (a "needle") is found at 109K, 248K, 500K and 1M tokens.
+**Long context** (`QWEN4_MAX_CTX=1048576`): prefill of the whole prompt, then 256 generated tokens:
+
+| prompt | prefill | prefill tokens/s | generation tokens/s |
+|---|---|---|---|
+| 512K tokens | 20.4 s | 25.6k | 512–525 |
+| 1M tokens | 49.2 s | 21.3k | 490–614 |
+
+A fact planted in the prompt (a "needle") is found at 109K, 248K, 500K and 1M tokens.
 
 ## Limitations
 
