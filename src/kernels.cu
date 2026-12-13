@@ -2172,7 +2172,12 @@ extern "C" void k_ikc_tail(const float *iqk, void *ikc, int p0, int T, cudaStrea
 // 128 dims are permuted alike in A and B so that a thread reads 8 contiguous dims (16 B) of a key per two k-steps:
 // k-steps 2s, 2s+1 of thread (gid, tig) cover dims 32s + 8tig + 0..7. A warp scores 8 blocks per step; the grid
 // strides over the blocks (its size is capped, see idx_grid in forward.c).
-#define IDX_MAXGRID 680
+extern "C" int k_nsm(void) {
+    static int n;
+    if (!n) cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, 0);
+    return n;
+}
+extern "C" int k_idx_maxgrid(void) { return 4 * k_nsm(); }   // 680 on the 5090
 __device__ __forceinline__ void mma_bf16(float *c, uint4 a, uint32_t b0, uint32_t b1) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1));
@@ -2348,7 +2353,7 @@ __global__ void __cluster_dims__(IDX_CL, 1, 1) __launch_bounds__(IDX_ST) idx_sel
 }
 extern "C" void k_indexer(const float *iq, const void *bkc, const int *pos, float *score, int64_t lds, uint32_t *sel, int sw, int T,
                           int max_blocks, cudaStream_t st) {
-    launch(idx_score_k, dim3(min((max_blocks + 63) / 64, IDX_MAXGRID)), dim3(256), st, iq, (const __nv_bfloat16 *)bkc, pos, score, lds, T);
+    launch(idx_score_k, dim3(min((max_blocks + 63) / 64, k_idx_maxgrid())), dim3(256), st, iq, (const __nv_bfloat16 *)bkc, pos, score, lds, T);
     static int init = 0;
     if (!init) {
         cudaFuncSetAttribute(idx_select_k<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, IDX_SKEYS(8) * 4);

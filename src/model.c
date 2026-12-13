@@ -274,7 +274,8 @@ void load(Model *m, const char *shard1, const char *shard2) {
     const GTensor *e = tensor(m, "token_embd.weight");
     m->embed = upload(e->data, e->nbytes);
 
-    // PLE: the 11.5 GB n-gram table lives in pinned host memory; the GPU reads its rows over PCIe
+    // PLE: the 11.5 GB n-gram table lives in pinned host memory, where the GPU reads its rows over PCIe, or in VRAM on a
+    // GPU with room for it (m->ple_vram: 48 GB or more, QWEN4_PLE=vram|host overrides)
     m->ple_key = M(m, "blk.1.ple_key.weight");
     m->ple_value = M(m, "blk.1.ple_value.weight");
     m->ple_nk = vec(tensor(m, "blk.1.ple_norm_key.weight"));
@@ -283,14 +284,23 @@ void load(Model *m, const char *shard1, const char *shard2) {
     m->ple_conv = vec(tensor(m, "blk.1.ple_conv1d.weight"));
     m->ple_hist = dalloc(9 * 8192 * 4);
     const GTensor *pt = tensor(m, "per_layer_token_embd.weight");
-    fprintf(stderr, "\nloading PLE table (%.1f GB) into pinned RAM...", pt->nbytes / 1e9);
-    uint8_t *host;
-    CK(cudaHostAlloc((void **)&host, pt->nbytes, cudaHostAllocMapped));
-    for (size_t off = 0; off < pt->nbytes; off += 1 << 30) {
-        size_t n = pt->nbytes - off < (1u << 30) ? pt->nbytes - off : (1u << 30);
-        memcpy(host + off, pt->data + off, n);
+    if (m->ple_vram) {
+        fprintf(stderr, "\nloading PLE table (%.1f GB) into VRAM...", pt->nbytes / 1e9);
+        m->ple_table = dalloc(pt->nbytes);
+        for (size_t off = 0; off < pt->nbytes; off += 1 << 30) {
+            size_t n = pt->nbytes - off < (1u << 30) ? pt->nbytes - off : (1u << 30);
+            CK(cudaMemcpy(m->ple_table + off, pt->data + off, n, cudaMemcpyHostToDevice));
+        }
+    } else {
+        fprintf(stderr, "\nloading PLE table (%.1f GB) into pinned RAM...", pt->nbytes / 1e9);
+        uint8_t *host;
+        CK(cudaHostAlloc((void **)&host, pt->nbytes, cudaHostAllocMapped));
+        for (size_t off = 0; off < pt->nbytes; off += 1 << 30) {
+            size_t n = pt->nbytes - off < (1u << 30) ? pt->nbytes - off : (1u << 30);
+            memcpy(host + off, pt->data + off, n);
+        }
+        CK(cudaHostGetDevicePointer((void **)&m->ple_table, host, 0));
     }
-    CK(cudaHostGetDevicePointer((void **)&m->ple_table, host, 0));
     int64_t tmp[16];
     gguf_ints(&m->g[0], "qwen4exp.ple.layer_multipliers", tmp, 3);
     for (int i = 0; i < 3; i++) m->hash.mult[i] = tmp[i];

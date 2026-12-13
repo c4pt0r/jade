@@ -235,12 +235,27 @@ int main(int argc, char **argv) {
     static Model model;
     Model *m = &model;
     // context limit (QWEN4_MAX_CTX, rounded up to 1024) and the K/V format that fits it next to the weights and the prefill
-    // buffers on 32 GB: bf16 to 262144, int8 to 524288, 4-bit beyond (QWEN4_KV=bf16|int8|q4 overrides)
+    // buffers. On 32 GB (the 5090): bf16 to 262144, int8 to 524288, 4-bit beyond. On a larger GPU (the RTX PRO 6000's
+    // 96 GB) the PLE table moves into VRAM and the K/V cache takes the most precise format that fits what is left
+    // (bf16 to the 2M limit there). QWEN4_KV=bf16|int8|q4 and QWEN4_PLE=vram|host override.
     m->max_ctx = getenv("QWEN4_MAX_CTX") ? atoi(getenv("QWEN4_MAX_CTX")) : CTX_DEFAULT;
     m->max_ctx = (m->max_ctx + 1023) / 1024 * 1024;
     if (m->max_ctx < 4096) m->max_ctx = 4096;
     if (m->max_ctx > CTX_LIMIT) m->max_ctx = CTX_LIMIT;
-    m->kvfmt = m->max_ctx <= 262144 ? KV_BF16 : m->max_ctx <= 524288 ? KV_I8 : KV_Q4;
+    size_t vram_free, vram_total;
+    CK(cudaMemGetInfo(&vram_free, &vram_total));
+    const int big = vram_total >= (size_t)48 << 30;
+    m->ple_vram = getenv("QWEN4_PLE") ? !strcmp(getenv("QWEN4_PLE"), "vram") : big;
+    if (!big) {
+        m->kvfmt = m->max_ctx <= 262144 ? KV_BF16 : m->max_ctx <= 524288 ? KV_I8 : KV_Q4;
+    } else {
+        // what the K/V caches of the 10 attention layers may take: the device's free memory less ~26 GB for the
+        // weights, buffers, drafter and graphs (28 GiB measured at 256K bf16, 5.4 GB of it K/V) and the PLE table
+        const double room = (double)vram_free - 26e9 - (m->ple_vram ? 11.6e9 : 0);
+        m->kvfmt = KV_Q4;
+        for (int f = KV_BF16; f < KV_Q4; f++)
+            if (10.0 * 2 * m->max_ctx * (kv_code_bytes(f) + kv_scale_bytes(f)) <= room) { m->kvfmt = f; break; }
+    }
     if (getenv("QWEN4_KV")) {
         const char *k = getenv("QWEN4_KV");
         m->kvfmt = !strcmp(k, "int8") ? KV_I8 : !strcmp(k, "q4") ? KV_Q4 : KV_BF16;

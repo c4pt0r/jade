@@ -133,6 +133,8 @@ void k_attn_prep(const float *qg, const float *kv, const float *iqk, const float
                  const float *iq_norm, const float *ik_norm, const int *pos, const float *rope_cs, float *qout, float *iqout,
                  KV c, void *ikc, void *bkc, int ring, int T, cudaStream_t st);
 void k_ikc_tail(const float *iqk, void *ikc, int p0, int T, cudaStream_t st);
+int k_nsm(void);         // SMs of device 0 (170 on the RTX 5090, 188 on the RTX PRO 6000): sizes grid caps
+int k_idx_maxgrid(void);  // the indexer score kernel's grid cap: 4 blocks per SM
 void k_indexer(const float *iq, const void *bkc, const int *pos, float *score, int64_t lds, uint32_t *sel, int sw, int T, int max_blocks,
                cudaStream_t st);
 void k_attention(const float *q, KV c, const int *pos, const uint32_t *sel, int sw, int use_sel, float *part, const float *qg, float *out,

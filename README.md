@@ -20,7 +20,7 @@ framework underneath.
 
 | | |
 |---|---|
-| GPU | an **NVIDIA RTX 5090** (32 GB, compute capability 12.0). Other GPUs are not supported. A second GPU is optional, for image input only |
+| GPU | an **NVIDIA RTX 5090** (32 GB, compute capability 12.0) or an **RTX PRO 6000 Blackwell** (96 GB, also 12.0; see below). Other GPUs are not supported. A second GPU is optional, for image input only |
 | OS | Linux (x86_64; tested on Ubuntu) |
 | Driver | NVIDIA 580 or newer (the open kernel modules, as RTX 50-series cards need) |
 | CUDA | the CUDA **13** toolkit (`nvcc`), to build; tested with 13.4 |
@@ -200,6 +200,22 @@ without that cache).
 | 1M tokens | 49.2 s | 21.3k | 490–614 |
 
 A fact planted in the prompt (a "needle") is found at 109K, 248K, 500K and 1M tokens.
+
+### RTX PRO 6000 Blackwell
+
+The RTX PRO 6000 (Server Edition, 188 SMs, 96 GB) is the same architecture as the 5090 (sm_120) and runs the same
+kernels; grid sizes follow the device's SM count. Its extra memory changes two things on a GPU of 48 GB or more:
+the 11.5 GB PLE table goes into VRAM instead of pinned host memory (`QWEN4_PLE=host` keeps it in RAM), and the K/V
+cache takes the most precise format that fits, which there is bf16 up to the 2M limit (`QWEN4_KV` still overrides).
+Measured on one RTX PRO 6000 Server Edition (driver 595, CUDA 13.2), 2026-12-13:
+
+| | think | chat | edit |
+|---|---|---|---|
+| decode tokens/s | 528 | 439 | 1079 |
+
+Decode is about 13% below the 5090, which has more memory bandwidth (1.79 against 1.6 TB/s); greedy output is the
+same bits as on the unmodified build. With `QWEN4_MAX_CTX=1048576` (K/V bf16, 54 GiB of VRAM in use) a needle test
+found all three facts at 412K and 825K tokens; the 825K-token request took 32.9 s end to end.
 
 ## Limitations
 

@@ -13,7 +13,7 @@
 #   --dry-run      the same as --check
 #   -h, --help     this help
 #
-# Needs: Linux, an NVIDIA RTX 5090 with driver 580 or newer, the CUDA 13 toolkit, gcc with OpenMP, make, curl,
+# Needs: Linux, an NVIDIA RTX 5090 or RTX PRO 6000 (Blackwell, sm_120) with driver 580 or newer, the CUDA 13 toolkit, gcc with OpenMP, make, curl,
 # python3 3.10 or newer, ~50 GB of free disk and 32 GB of RAM or more. Image input is optional and runs on a second
 # GPU if there is one, else on the CPU.
 set -euo pipefail
@@ -75,7 +75,8 @@ gpu=$(printf '%s\n' "$sm120" | head -1)
 gname=$(printf '%s' "$gpu" | awk -F', ' '{print $2}'); gidx=${gpu%%,*}
 case $gname in
     *5090*) ok "$gname, $(printf '%s' "$gpu" | awk -F', ' '{print $4}')" ;;
-    *) warn "$gname is sm_120 but not an RTX 5090: jade is only tested on the 5090 (170 SMs, 32 GB); it may not work" ;;
+    *"RTX PRO 6000"*) ok "$gname, $(printf '%s' "$gpu" | awk -F', ' '{print $4}') (the PLE table goes into VRAM, the K/V cache stays bf16 to 2M)" ;;
+    *) warn "$gname is sm_120 but not an RTX 5090 or RTX PRO 6000: jade is tested on those two only; it may not work" ;;
 esac
 if [ "$NGPU" -gt 1 ]; then
     info "$NGPU GPUs: the engine uses CUDA device 0 (CUDA numbers the fastest card first, normally the 5090)"

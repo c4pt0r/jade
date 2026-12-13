@@ -152,6 +152,7 @@ typedef struct {
     int host_pos;
     int max_ctx;      // context limit (QWEN4_MAX_CTX, a multiple of 1024): sizes the caches, the scores and the bitmaps
     int kvfmt;        // K/V cache format (KV_*)
+    int ple_vram;     // the PLE table in VRAM (GPUs with room: 48 GB or more) instead of pinned host memory
     int sw;           // words of a selection bitmap row (max_ctx / 128)
     int64_t ss;       // floats of a decode score row (max_ctx / 4)
     cudaStream_t st;

@@ -497,7 +497,7 @@ extern "C" void k_df_gemv4(QW W, QX xq, int T, float *y, int64_t ldy, cudaStream
     int tiles = (W.rows + 15) / 16, np2 = W.cols / 64, S = 1;
     static int nosplit = -1;
     if (nosplit < 0) nosplit = getenv("QWEN4_DF_NOSPLIT") != NULL;
-    while (!nosplit && (tiles < 64 || np2 >= 64) && tiles * S < 340 && np2 / (S + 1) >= 8) S++;
+    while (!nosplit && (tiles < 64 || np2 >= 64) && tiles * S < 2 * k_nsm() && np2 / (S + 1) >= 8) S++;
     if (tiles > DF_G4_TILES || (int64_t)S * tiles * 128 > DF_G4_SCRATCH) S = 1;
     launch(df_gemv4_k, dim3(tiles, S), dim3(256), 0, st, W, xq, T, y, ldy, df_g4_part, df_g4_cnt);
 }
