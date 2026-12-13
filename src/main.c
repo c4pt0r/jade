@@ -1,6 +1,7 @@
 // main.c - command line: load the model, then --serve (production), one of the tools (tools.c), or the CLI generation
 // loops below (plain decode with one graph per step, or speculative decode with the drafters and the window policy).
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "jade.h"
@@ -232,6 +233,14 @@ int main(int argc, char **argv) {
     }
     if (!ids_arg) { fputs(usage, stderr); return 1; }
     const char *dir = data_dir(dir_arg);
+    // the weights: unsloth's GGUF of this quantization (JADE_GGUF, default UD-Q4_K_XL; UD-Q6_K_XL keeps the experts in
+    // Q6_K and the embedding tables in Q8_0, for a GPU with room, like the RTX PRO 6000)
+    const char *gq = getenv("JADE_GGUF") && *getenv("JADE_GGUF") ? getenv("JADE_GGUF") : "UD-Q4_K_XL";
+    char s1[512], s2[512];
+    snprintf(s1, sizeof s1, "%.400s/Qwen4-35B-A3B-%.40s-00001-of-00002.gguf", dir, gq);
+    snprintf(s2, sizeof s2, "%.400s/Qwen4-35B-A3B-%.40s-00002-of-00002.gguf", dir, gq);
+    struct stat st1, st2;
+    if (stat(s1, &st1) || stat(s2, &st2)) { fprintf(stderr, "no weights %s, %s\n", s1, s2); return 1; }
     static Model model;
     Model *m = &model;
     // context limit (QWEN4_MAX_CTX, rounded up to 1024) and the K/V format that fits it next to the weights and the prefill
@@ -249,9 +258,10 @@ int main(int argc, char **argv) {
     if (!big) {
         m->kvfmt = m->max_ctx <= 262144 ? KV_BF16 : m->max_ctx <= 524288 ? KV_I8 : KV_Q4;
     } else {
-        // what the K/V caches of the 10 attention layers may take: the device's free memory less ~26 GB for the
-        // weights, buffers, drafter and graphs (28 GiB measured at 256K bf16, 5.4 GB of it K/V) and the PLE table
-        const double room = (double)vram_free - 26e9 - (m->ple_vram ? 11.6e9 : 0);
+        // what the K/V caches of the 10 attention layers may take: the device's free memory less the weights (the
+        // first shard; about the same in VRAM once repacked), ~3 GB of buffers, drafter and graphs (measured: 28 GiB at
+        // 256K bf16 with UD-Q4_K_XL, 5.4 GB of it K/V), and the PLE table (the second shard) when it goes into VRAM
+        const double room = (double)vram_free - (double)st1.st_size - 3e9 - (m->ple_vram ? (double)st2.st_size : 0);
         m->kvfmt = KV_Q4;
         for (int f = KV_BF16; f < KV_Q4; f++)
             if (10.0 * 2 * m->max_ctx * (kv_code_bytes(f) + kv_scale_bytes(f)) <= room) { m->kvfmt = f; break; }
@@ -284,14 +294,15 @@ int main(int argc, char **argv) {
     skip = getenv("QWEN4_SKIP");
     if (getenv("QWEN4_DUMP")) dump_file = fopen(getenv("QWEN4_DUMP"), "wb");
     if (getenv("QWEN4_TAPS")) { taps_file = fopen(getenv("QWEN4_TAPS"), "wb"); taps_buf = malloc(MAXT * 5 * 2048 * 4); }
-    char s1[512], s2[512];
-    snprintf(s1, sizeof s1, "%.400s/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", dir);
-    snprintf(s2, sizeof s2, "%.400s/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", dir);
     double t0 = now();
     model_dir = dir;
+    static char rq[64];
+    if (strcmp(gq, "UD-Q4_K_XL")) { snprintf(rq, sizeof rq, "requant-%.40s", gq); requant_dir = rq; }
     // default precision overrides: routed experts Q4_K (verify windows read many experts; PPL unchanged within noise)
     // and the router in Q8_0 (int8 path). QWEN4_QUANT="" keeps every tensor as in the file.
-    parse_quant(getenv("QWEN4_QUANT") ? getenv("QWEN4_QUANT") : "exp=q4k,rt=q8");
+    // A larger file's experts (UD-Q6_K_XL: Q6_K) go to Q8_0 instead: next to lossless, and the prefill GEMMs take Q8_0 but
+    // not Q6_K (prompts read ~27x slower with Q6_K experts)
+    parse_quant(getenv("QWEN4_QUANT") ? getenv("QWEN4_QUANT") : !strcmp(gq, "UD-Q4_K_XL") ? "exp=q4k,rt=q8" : "exp=q8,rt=q8");
     load(m, s1, s2);
     fprintf(stderr, "loaded in %.1f s; context %d, K/V %s\n", now() - t0, m->max_ctx, (const char *[]){"bf16", "int8", "q4"}[m->kvfmt]);
     m->int8 = getenv("QWEN4_FP32") ? 0 : getenv("QWEN4_INT8") ? atoi(getenv("QWEN4_INT8")) : ~0;   // int8 activations + dp4a (default)

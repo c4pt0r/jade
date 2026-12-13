@@ -40,6 +40,7 @@
 // ---------------------------------------------------------------------------------------------------------------
 // drafter_kernels.cu
 // ---------------------------------------------------------------------------------------------------------------
+void k_df_set_embed_q8(int q8);
 void k_df_embed(const uint8_t *table, const int *ids, float *out, int n, cudaStream_t st);
 void k_df_rms(const float *x, int64_t ldx, const float *res, float *res_out, const float *w, float *out, int64_t ldo, int n, QX xq,
               cudaStream_t st);
@@ -164,6 +165,7 @@ typedef struct {
 // model.c
 // ---------------------------------------------------------------------------------------------------------------
 extern size_t vram_used;
+extern const char *requant_dir;   // its subdirectory of requantized matrices
 extern const char *model_dir;   // the data directory: GGUF shards, requant/ cache, dflash2/, vision/
 void *dalloc(size_t n);
 void *upload(const void *src, size_t n);

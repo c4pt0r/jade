@@ -113,6 +113,7 @@ void k_gemv(QW W, const Plan *plan, int ngroups, int np, int mode, const float *
 int k_gemv2(QW A, const Plan *pa, int nga, float *ya, int64_t ldya, QW B, const Plan *pb, int ngb, float *yb, int64_t ldyb,
             int np, QX xq, cudaStream_t st);
 void k_quant_x(const float *x, int64_t ldx, int mode, int rows, int cols, QX out, cudaStream_t st);
+void k_set_table_types(int embed_is_q8, int ple_is_q8);   // token / PLE tables: IQ4_NL (0) or Q8_0 (1)
 void k_embed(const uint8_t *table, const int *tokens, const int *pos, float *h, int T, cudaStream_t st);
 void k_img_embed(const void *src, float *h, int n, cudaStream_t st);
 void k_hc_write_norm(float *h, const float *y, const float *o_prev, const float *w, float *xn, QX xq, int T, cudaStream_t st);

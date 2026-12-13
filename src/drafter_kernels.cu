@@ -71,17 +71,21 @@ static __device__ __forceinline__ void quant32(float v, QX q, int64_t r, int col
 }
 
 __constant__ int8_t df_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-// rows of the target's IQ4_NL token table: out[r] = embed(ids[r])
-__global__ void df_embed_k(const uint8_t *table, const int *ids, float *out) {
+// rows of the target's token table (IQ4_NL, or Q8_0 with q8): out[r] = embed(ids[r])
+__global__ void df_embed_k(const uint8_t *table, const int *ids, float *out, int q8) {
     PDL_ENTRY();
     int r = blockIdx.x, c = blockIdx.y * 256 + threadIdx.x, i = c % 32;
-    const uint8_t *b = table + (int64_t)ids[r] * (DF_H / 32 * 18) + (c / 32) * 18;
+    const int bb = q8 ? 34 : 18;
+    const uint8_t *b = table + (int64_t)ids[r] * (DF_H / 32 * bb) + (c / 32) * bb;
     float d = __half2float(*(const __half *)b);
+    if (q8) { out[r * DF_H + c] = d * (float)(int8_t)b[2 + i]; return; }
     uint8_t q = b[2 + (i % 16)];
     out[r * DF_H + c] = d * df_iq4nl[i < 16 ? (q & 0xF) : (q >> 4)];
 }
+static int df_embed_q8;
+extern "C" void k_df_set_embed_q8(int q8) { df_embed_q8 = q8; }
 extern "C" void k_df_embed(const uint8_t *table, const int *ids, float *out, int n, cudaStream_t st) {
-    launch(df_embed_k, dim3(n, DF_H / 256), dim3(256), 0, st, table, ids, out);
+    launch(df_embed_k, dim3(n, DF_H / 256), dim3(256), 0, st, table, ids, out, df_embed_q8);
 }
 
 // v = x (+ res); res_out = v (when given); out = v * rsqrt(mean(v^2) + eps) * w      (one block per row)

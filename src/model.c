@@ -109,13 +109,15 @@ enum { G_DN, G_ATTN, G_HCD, G_HCU, G_SH, G_EXP, G_LM, G_N };
 static const char *group_name[G_N] = {"dn", "attn", "hcd", "hcu", "sh", "exp", "lm"};
 static int group_type[G_N];   // 0 = keep the file's type
 const char *model_dir;
+const char *requant_dir = "requant";   // requant-<file> for a file other than UD-Q4_K_XL: the cache is keyed by tensor name
 static int router_bf16;   // rt=bf16 (1) or rt=q8 (2): the router (+ shared gate row) in bf16, or Q8_0 for the int8 path
 void parse_quant(const char *spec) {
     for (const char *p = spec; p && *p;) {
         char key[16] = {0}, val[16] = {0};
         sscanf(p, "%15[^=]=%15[^,]", key, val);
         if (!strcmp(key, "rt")) router_bf16 = !strcmp(val, "bf16") ? 1 : !strcmp(val, "q8") ? 2 : 0;
-        int t = !strcmp(val, "q4k") ? GGML_Q4_K : !strcmp(val, "q5k") ? GGML_Q5_K : !strcmp(val, "q6k") ? GGML_Q6_K : 0;
+        int t = !strcmp(val, "q4k") ? GGML_Q4_K : !strcmp(val, "q5k") ? GGML_Q5_K : !strcmp(val, "q6k") ? GGML_Q6_K
+              : !strcmp(val, "q8") ? GGML_Q8_0 : 0;   // q8: Q8_0, which the prefill GEMMs take (Q5_K / Q6_K they do not)
         for (int g = 0; g < G_N; g++)
             if (!strcmp(key, group_name[g])) group_type[g] = t;
         p = strchr(p, ',');
@@ -126,7 +128,7 @@ void parse_quant(const char *spec) {
 static uint8_t *requant(const char *name, int from, int to, const uint8_t *src, int64_t rows, int64_t cols) {
     size_t rb = ggml_row_bytes(to, cols), total = rows * rb;
     char path[600];
-    snprintf(path, sizeof path, "%s/requant/%s-%d.bin", model_dir, name, to);
+    snprintf(path, sizeof path, "%s/%s/%s-%d.bin", model_dir, requant_dir, name, to);
     uint8_t *dst = malloc(total);
     FILE *f = fopen(path, "rb");
     if (f) {
@@ -145,9 +147,9 @@ static uint8_t *requant(const char *name, int from, int to, const uint8_t *src, 
         }
         free(x);
     }
-    snprintf(path, sizeof path, "%s/requant", model_dir);
+    snprintf(path, sizeof path, "%s/%s", model_dir, requant_dir);
     mkdir(path, 0755);
-    snprintf(path, sizeof path, "%s/requant/%s-%d.bin", model_dir, name, to);
+    snprintf(path, sizeof path, "%s/%s/%s-%d.bin", model_dir, requant_dir, name, to);
     if ((f = fopen(path, "wb"))) { fwrite(dst, 1, total, f); fclose(f); }
     return dst;
 }
@@ -272,6 +274,7 @@ void load(Model *m, const char *shard1, const char *shard2) {
     m->out_up = CATG(G_HCU, tensor(m, "output_hc_up.weight"));
     m->lm_head = CATG(G_LM, tensor(m, "output.weight"));
     const GTensor *e = tensor(m, "token_embd.weight");
+    if (e->type != GGML_IQ4_NL && e->type != GGML_Q8_0) { fprintf(stderr, "token_embd: type %d, not IQ4_NL or Q8_0\n", e->type); exit(1); }
     m->embed = upload(e->data, e->nbytes);
 
     // PLE: the 11.5 GB n-gram table lives in pinned host memory, where the GPU reads its rows over PCIe, or in VRAM on a
@@ -284,6 +287,9 @@ void load(Model *m, const char *shard1, const char *shard2) {
     m->ple_conv = vec(tensor(m, "blk.1.ple_conv1d.weight"));
     m->ple_hist = dalloc(9 * 8192 * 4);
     const GTensor *pt = tensor(m, "per_layer_token_embd.weight");
+    if (pt->type != GGML_IQ4_NL && pt->type != GGML_Q8_0) { fprintf(stderr, "per_layer_token_embd: type %d, not IQ4_NL or Q8_0\n", pt->type); exit(1); }
+    k_set_table_types(e->type == GGML_Q8_0, pt->type == GGML_Q8_0);
+    k_df_set_embed_q8(e->type == GGML_Q8_0);
     if (m->ple_vram) {
         fprintf(stderr, "\nloading PLE table (%.1f GB) into VRAM...", pt->nbytes / 1e9);
         m->ple_table = dalloc(pt->nbytes);

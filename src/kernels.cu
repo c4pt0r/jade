@@ -1373,7 +1373,9 @@ extern "C" void k_quant_x(const float *x, int64_t ldx, int mode, int rows, int c
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Embedding: rows of the IQ4_NL token table, repeated into the 4 hyper-connection streams. Also used for PLE rows.
+// Embedding: rows of the token table, repeated into the 4 hyper-connection streams. Also used for PLE rows. The tables
+// are IQ4_NL in the UD-Q4_K_XL file and Q8_0 in the larger ones (UD-Q6_K_XL, UD-Q8_K_XL): k_set_table_types says which.
+// Both have 32-value blocks led by an fp16 scale: IQ4_NL 18 bytes (16 nibbles into a 16-entry codebook), Q8_0 34 bytes.
 // ---------------------------------------------------------------------------------------------------------------
 __constant__ int8_t kvalues_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 __device__ __forceinline__ float deq_iq4nl(const uint8_t *row, int c) {   // element c of an IQ4_NL row
@@ -1382,18 +1384,25 @@ __device__ __forceinline__ float deq_iq4nl(const uint8_t *row, int c) {   // ele
     uint8_t q = b[2 + (i & 15)];
     return h2f(b) * kvalues_iq4nl[i < 16 ? (q & 0xF) : (q >> 4)];
 }
-__global__ void embed_k(const uint8_t *table, const int *tokens, const int *pos, float *h, int hidden, int hc) {
+__device__ __forceinline__ float deq_q8_0(const uint8_t *row, int c) {   // element c of a Q8_0 row
+    const uint8_t *b = row + (c / 32) * 34;
+    return h2f(b) * (float)(int8_t)b[2 + c % 32];
+}
+__device__ __forceinline__ float deq_tab(const uint8_t *row, int c, int q8) { return q8 ? deq_q8_0(row, c) : deq_iq4nl(row, c); }
+static int embed_q8, ple_q8;   // the token table's and the PLE table's type: 0 IQ4_NL, 1 Q8_0
+extern "C" void k_set_table_types(int embed_is_q8, int ple_is_q8) { embed_q8 = embed_is_q8; ple_q8 = ple_is_q8; }
+__global__ void embed_k(const uint8_t *table, const int *tokens, const int *pos, float *h, int hidden, int hc, int q8) {
     PDL_ENTRY();
     int t = blockIdx.x;
     int tok = tokens[*pos + t];
-    const uint8_t *row = table + (int64_t)tok * (hidden / 32 * 18);
+    const uint8_t *row = table + (int64_t)tok * (hidden / 32 * (q8 ? 34 : 18));
     for (int c = threadIdx.x; c < hidden; c += blockDim.x) {
-        float v = deq_iq4nl(row, c);
+        float v = deq_tab(row, c, q8);
         for (int s = 0; s < hc; s++) h[(int64_t)t * hidden * hc + s * hidden + c] = v;
     }
 }
 extern "C" void k_embed(const uint8_t *table, const int *tokens, const int *pos, float *h, int T, cudaStream_t st) {
-    launch(embed_k, dim3(T), dim3(256), st, table, tokens, pos, h, HIDDEN, HC);
+    launch(embed_k, dim3(T), dim3(256), st, table, tokens, pos, h, HIDDEN, HC, embed_q8);
 }
 // image rows (bf16 [n][2048], host-mapped) in place of n token embeddings, into every hyper-connection stream
 __global__ void img_embed_k(const __nv_bfloat16 *src, float *h, int hidden, int hc) {
@@ -2591,10 +2600,10 @@ extern "C" void k_moe_route(const float *logits, int T, Plan *gu, Plan *down, fl
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// PLE (layer 1). n-gram ids from the token history (EOS-separated segments), rows gathered from the host-mapped
-// IQ4_NL table: emb[T][16 heads x 128].
+// PLE (layer 1). n-gram ids from the token history (EOS-separated segments), rows gathered from the table (host-mapped,
+// or in VRAM on a large GPU; IQ4_NL, 72-byte rows, or Q8_0, 136-byte rows): emb[T][16 heads x 128].
 // ---------------------------------------------------------------------------------------------------------------
-__global__ void ple_embed_k(const int *tokens, const int *pos, const uint8_t *table, PleHash hs, float *emb) {
+__global__ void ple_embed_k(const int *tokens, const int *pos, const uint8_t *table, PleHash hs, float *emb, int q8) {
     PDL_ENTRY();
     int t = blockIdx.x, hh = blockIdx.y, j = threadIdx.x;   // 16 heads, 128 threads
     int p = *pos + t;
@@ -2605,13 +2614,14 @@ __global__ void ple_embed_k(const int *tokens, const int *pos, const uint8_t *ta
     long long mixed = (t0 * hs.mult[0]) ^ (t1 * hs.mult[1]);
     if (hh >= 8) mixed ^= t2 * hs.mult[2];
     long long id = mixed % hs.size[hh] + hs.offset[hh];   // mixed >= 0: multipliers keep products below 2^63
-    __shared__ uint8_t row[72];
-    if (j < 18) *(uint32_t *)(row + 4 * j) = *(const uint32_t *)(table + id * 72 + 4 * j);   // zero-copy read over PCIe
+    __shared__ __align__(4) uint8_t row[136];
+    const int words = q8 ? 34 : 18;   // one 128-value row: 4 blocks of 34 or 18 bytes
+    if (j < words) *(uint32_t *)(row + 4 * j) = *(const uint32_t *)(table + id * (4 * words) + 4 * j);   // zero-copy over PCIe when host-mapped
     __syncthreads();
-    emb[t * 2048 + hh * 128 + j] = deq_iq4nl(row, j);
+    emb[t * 2048 + hh * 128 + j] = deq_tab(row, j, q8);
 }
 extern "C" void k_ple_embed(const int *tokens, const int *pos, const uint8_t *table, PleHash hs, float *emb, int T, cudaStream_t st) {
-    launch(ple_embed_k, dim3(T, 16), dim3(128), st, tokens, pos, table, hs, emb);
+    launch(ple_embed_k, dim3(T, 16), dim3(128), st, tokens, pos, table, hs, emb, ple_q8);
 }
 // per (t, stream): gate = signed_sqrt(norm_k(key_s) . norm_q(h_s) / sqrt(2048)); val_s = sigmoid(gate) * value;
 // vn_s = norm_conv(val_s). key[T][8192], value[T][2048] from GEMVs.
