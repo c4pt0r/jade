@@ -142,7 +142,7 @@ typedef struct {
     struct Pf *pf, *pfl[2];       // batched prefill: the chunk being issued; the buffers of each lane (see prefill.c)
     Plan *dense_plan[MAXT + 1], *shared_plan[MAXT + 1], *plan_gu, *plan_down;
     // current matmul input (see input()): fp32 source with its transform, and the int8 copy when int8 is on
-    int int8, fuse, noprefetch;               // fuse: QWEN4_NOFUSE=1 turns off the multi-op launches (for A/B checks)
+    int int8, fuse, noprefetch, serve;        // fuse: QWEN4_NOFUSE=1 turns off the multi-op launches (for A/B checks)
     unsigned *route_counter;
     SampleP *samp;   // the running request's sampling (zeroed: greedy)
     QX xq;
@@ -174,6 +174,7 @@ QW mat_from(Model *m, const char *name, int type, const uint8_t *src, int64_t ro
 void parse_quant(const char *spec);
 size_t kv_code_bytes(int f);
 size_t kv_scale_bytes(int f);
+size_t gpu_free_bytes(void);
 void load(Model *m, const char *shard1, const char *shard2);
 void init_bytes(void);
 void print_token(Model *m, int id);
@@ -216,6 +217,7 @@ void df_draft(Model *m, int anchor, int p, int *tok, float *conf);
 // ---------------------------------------------------------------------------------------------------------------
 // prefill.c
 // ---------------------------------------------------------------------------------------------------------------
+size_t pf_bytes(int max_ctx, int chunk, int use_df);
 int pf_chunk(const Model *m);
 int pf_supported(Model *m);
 void pf_alloc(Model *m);

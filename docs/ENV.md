@@ -60,7 +60,7 @@ Three groups:
 
 | variable | default | meaning |
 |---|---|---|
-| `QWEN4_KV` | by context | K/V cache format: `bf16` (default to 256K), `int8` (to 512K), `q4` (4-bit, Hadamard-rotated, beyond). On a GPU of 48 GB or more: the most precise format that fits the free VRAM (bf16 to 2M on the RTX PRO 6000) |
+| `QWEN4_KV` | by context & free VRAM | K/V cache format: `bf16` (default to 256K), `int8` (to 512K), `q4` (4-bit, Hadamard-rotated, beyond); steps down automatically when physical free VRAM at start cannot fit the default format. On a GPU of 48 GB or more: the most precise format that fits the free VRAM (bf16 to 2M on the RTX PRO 6000) |
 | `QWEN4_PLE` | by GPU | where the 11.5 GB PLE table lives: `vram` (default on a GPU of 48 GB or more) or `host` (pinned RAM, read over PCIe; the default on the 5090) |
 | `QWEN4_QUANT` | `exp=q4k,rt=q8` | weight precision overrides per group, `group=type,...`; groups `dn attn hcd hcu sh exp lm` take `q4k q5k q6k q8` (`q8`: Q8_0, the one higher type the prefill GEMMs take), `rt` (router) takes `bf16` or `q8`; `""` keeps the file's types. With `JADE_GGUF=UD-Q6_K_XL` the default is `exp=q8,rt=q8`. Requantized matrices are cached in `<data>/requant/` |
 | `QWEN4_FP32` | unset | fp32 activations everywhere instead of int8 (A/B; slow) |
@@ -89,7 +89,7 @@ Three groups:
 | variable | default | meaning |
 |---|---|---|
 | `QWEN4_PREFILL` | 1 | 0: prompts go through 16-row windows instead of the batched path (A/B; ~1.4k tok/s) |
-| `QWEN4_PF_CHUNK` | 8192 (4096 past 512K) | prefill chunk tokens (32 .. 16384) |
+| `QWEN4_PF_CHUNK` | 8192 (4096 past 512K or low free VRAM) | prefill chunk tokens (32 .. 16384); steps down to 4096 / 2048 automatically when physical free VRAM cannot fit two 8192-token lanes |
 | `QWEN4_PF_LANES` | 2 | 1: one prefill lane (for profiling; QWEN4_PROF times overlap with two) |
 | `QWEN4_PPL_PF` | unset | `--ppl` through the batched prefill path |
 | `QWEN4_PPL_T` | 16 | `--ppl` window width on the window path |
