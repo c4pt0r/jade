@@ -195,9 +195,6 @@ without that cache).
 **Long context**: 512–517 tokens/s generation after a 512K-token prompt, 490–614 after 1M; a fact planted in the
 prompt (a "needle") is found at 109K, 248K, 500K and 1M tokens.
 
-**Quality**: perplexity 4.836 (generation path) and 4.863 (prompt path) against 4.830 for the unmodified weights, a
-geometric mean over code, Chinese and English texts.
-
 ## Limitations
 
 jade is specialized on purpose, and the specialization has costs:
@@ -213,12 +210,12 @@ jade is specialized on purpose, and the specialization has costs:
 - **Memory.** About 21 GB of VRAM or more for weights and buffers before the K/V cache, plus host RAM for the 11.5 GB
   PLE table, which stays in pinned (page-locked) memory.
 - **Long context trades a little quality for memory.** Past 256K the K/V cache is int8 (to 512K) and Hadamard-rotated
-  4-bit beyond; this costs some precision against bf16 K/V (under 1% in perplexity), though a fact planted in the
+  4-bit beyond; this costs a little precision against bf16 K/V, though a fact planted in the
   prompt is still found at 500K and 1M tokens in 6 of 6 trials. At 1M tokens VRAM is tight.
 - **Repeatable, but not invariant.** Greedy output repeats exactly for identical requests, but a different draft
   model checkpoint can flip a token where two candidates are nearly tied, and change the continuation from there.
-- **Slightly below the unmodified model's quality:** perplexity 4.836 (generation path) and 4.863 (prompt path)
-  against 4.830: the cost of int8 activations and of the routed experts' Q4_K copies.
+- **Very slightly below the unmodified model's quality**, the cost of 8-bit activations and of re-quantized expert
+  weights; the measurements are in docs/BENCHMARKING.md.
 - **Image input is optional and off by default.** The vision tower runs in torch beside the engine: on a second GPU if
   there is one (50–150 ms an image on an RTX 3090), else on the CPU (about 1.5 s for a 500-token screenshot), since the
   engine fills the 5090. Text never needs a second GPU.
