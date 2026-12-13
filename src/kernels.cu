@@ -1463,7 +1463,6 @@ __global__ void hc_norm_k(float *h, const float *y, const float *ye, const float
 #define HCS_CH 512           // columns per down item (a quarter of a stream)
 #define HCS_NCH (HC * HIDDEN / HCS_CH)
 #define HCS_RG 64            // rows per down item
-#define HCS_PS 20            // shared-memory stride of a 16-value part (+4 floats: conflict-free float4 reads)
 #define HCS_NUP (HIDDEN / 32)
 #define HCU_C 32     // (also used by hc_up_mix_k below)
 #define HCU_PAD 132
@@ -1484,17 +1483,9 @@ __device__ __forceinline__ unsigned ld_acquire(const unsigned *p) {
     asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
 }
-// four int8 as floats, exactly and on the FMA pipe: q + 128 as the low byte of 2^23 + (q + 128), less 2^23 + 128
-__device__ __forceinline__ float4 i8x4_f(unsigned q) {
-    unsigned u = q ^ 0x80808080u;
-    return make_float4(__uint_as_float(__byte_perm(u, 0x4B000000u, 0x7650u)) - 8388736.f,
-                       __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7651u)) - 8388736.f,
-                       __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7652u)) - 8388736.f,
-                       __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7653u)) - 8388736.f);
-}
 __device__ void hcs_down(const HcArgs &a, int it) {
-    __shared__ __align__(16) float as[HC_TMAX][HCS_CH / 16 * HCS_PS];
-    __shared__ float red[8][HC_TMAX];
+    __shared__ __align__(16) int8_t aq[HC_TMAX][HCS_CH];
+    __shared__ float ad[HC_TMAX][HCS_CH / 32], red[8][HC_TMAX];
     int tid = threadIdx.x, w = tid / WARP, lane = tid % WARP, T = a.T, R = a.down.rows;
     int rg = it / HCS_NCH, cc = it % HCS_NCH, gc0 = cc * HCS_CH, s = gc0 / HIDDEN;   // first column (of 8192), stream
     // this lane's weights: rows rg*64 + 8w .. +7, part `lane` of the chunk (all loads in flight before the staging)
@@ -1506,12 +1497,12 @@ __device__ void hcs_down(const HcArgs &a, int it) {
         wq[i] = __ldcg((const int4 *)((const int8_t *)a.down.w + (int64_t)row * a.down.cols + gc0 + lane * 16));
         wd[i] = __half2float(__ldcg((const __half *)a.down.s + (int64_t)row * (a.down.cols / 32) + (gc0 + lane * 16) / 32));
     }
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-    // h' for every token: all tokens' loads are issued before any store (a token per round trip would make the
-    // item's latency grow with T)
     float nv[2], hv[HC_TMAX][2];
 #pragma unroll
     for (int k = 0; k < 2; k++) nv[k] = a.nw[gc0 + tid + 256 * k];
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    // h' for every token: all tokens' loads are issued before any store (a token per round trip would make the
+    // item's latency grow with T)
 #pragma unroll
     for (int t = 0; t < HC_TMAX; t++) {
         if (t < T) {
@@ -1534,10 +1525,11 @@ __device__ void hcs_down(const HcArgs &a, int it) {
             float ss = 0.f;
 #pragma unroll
             for (int k = 0; k < 2; k++) {
-                int j = tid + 256 * k;   // column within the chunk
-                float v = hv[t][k];
+                int j = tid + 256 * k;   // column within the chunk (warp w holds 32 consecutive columns)
+                float v = hv[t][k], u = v * nv[k], d = warp_max(fabsf(u)) / 127.f;
                 ss += v * v;
-                as[t][(j / 16) * HCS_PS + j % 16] = v * nv[k];
+                aq[t][j] = (int8_t)(d > 0.f ? __float2int_rn(u / d) : 0);
+                if (lane == 0) ad[t][j / 32] = d;
                 if (rg == 0) a.h_out[(int64_t)t * HC * HIDDEN + gc0 + j] = v;
             }
             ss = warp_sum(ss);
@@ -1550,24 +1542,19 @@ __device__ void hcs_down(const HcArgs &a, int it) {
         for (int i = 0; i < 8; i++) v += red[i][tid];
         a.pss[tid * HCS_NCH + cc] = v;
     }
-    // partial dots of the 8 rows x part `lane`, then a warp sum per (row, token)
+    // partial dots of the 8 rows x part `lane` via dp4a, then a warp sum per (row, token)
 #pragma unroll
     for (int t = 0; t < HC_TMAX; t++) {
         if (t >= T) break;
-        const float4 *xp = (const float4 *)&as[t][lane * HCS_PS];
-        float4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
-        float xv[16] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w, x2.x, x2.y, x2.z, x2.w, x3.x, x3.y, x3.z, x3.w};
-        float v[8];
+        int4 xq = *(const int4 *)(aq[t] + lane * 16);
+        float xd = ad[t][lane / 2], v[8];
 #pragma unroll
         for (int i = 0; i < 8; i++) {
-            const unsigned *qw = (const unsigned *)&wq[i];
-            float sum = 0.f;
-#pragma unroll
-            for (int k = 0; k < 4; k++) {
-                float4 f = i8x4_f(qw[k]);
-                sum += f.x * xv[4 * k] + f.y * xv[4 * k + 1] + f.z * xv[4 * k + 2] + f.w * xv[4 * k + 3];
-            }
-            v[i] = sum * wd[i];
+            int dot = __dp4a(wq[i].x, xq.x, 0);
+            dot = __dp4a(wq[i].y, xq.y, dot);
+            dot = __dp4a(wq[i].z, xq.z, dot);
+            dot = __dp4a(wq[i].w, xq.w, dot);
+            v[i] = (float)dot * (wd[i] * xd);
         }
         // reduce-scatter over the lanes (9 shuffles for 8 sums): lane bits 4, 3, 2 pick the row, bits 1, 0 are summed
         bool b4 = lane & 16, b3 = lane & 8, b2 = lane & 4;
@@ -1586,13 +1573,14 @@ __device__ void hcs_down(const HcArgs &a, int it) {
     if (tid == 0) atomicAdd(&a.cnt[4], 1u);   // (cnt: the group's counters)
 }
 __device__ void hcs_up(const HcArgs &a, int u, unsigned n_down, const HcArgs &a0, int ng) {
-    __shared__ float lo[HC_TMAX][2 * HCU_PAD];
-    __shared__ float mix[HC_TMAX][HC][HCU_C], rrs[HC_TMAX][HC];
+    __shared__ float lof[HC_TMAX][HC_RANK];
+    __shared__ __align__(16) int8_t loq[HC_TMAX][HC_RANK];
+    __shared__ float lod[HC_TMAX][HC_RANK / 32], mix[HC_TMAX][HC][HCU_C], rrs[HC_TMAX][HC];
     int tid = threadIdx.x, w = tid / WARP, lane = tid % WARP, T = a.T, R = a.down.rows;
     int c0 = u * HCU_C, j = tid / 2, half = tid % 2, st = j / HCU_C, c = j % HCU_C;
     int64_t row = (int64_t)st * HIDDEN + c0 + c;
     // everything that does not depend on the down items, before waiting for them: this thread's half row of `up`,
-    // and (warp w = token w, lane = column c0 + lane) h' and the norm weights of the 4 streams
+    // and the norm weights of the 4 streams
     int4 q[8];
     const int4 *wp = (const int4 *)((const int8_t *)a.up.w + row * HC_RANK + half * 128);
 #pragma unroll
@@ -1602,25 +1590,16 @@ __device__ void hcs_up(const HcArgs &a, int u, unsigned n_down, const HcArgs &a0
     for (int i = 0; i < 4; i++) d[i] = h2f((const __half *)a.up.s + row * (HC_RANK / 32) + half * 4 + i);
     float hp[HC], nv[HC];
     int tw = w, cc = c0 + lane;
+#pragma unroll
+    for (int s2 = 0; s2 < HC; s2++) nv[s2] = a.nw[s2 * HIDDEN + cc];
     asm volatile("griddepcontrol.wait;" ::: "memory");
-    if (tw < T) {
-        float yv = 0.f;
-        if (a.y) {
-            yv = (a.ye ? sigm(a.lg[tw * 257 + 256]) : 1.f) * a.y[tw * HIDDEN + cc];
-            if (a.ye)
-#pragma unroll
-                for (int k = 0; k < 8; k++) yv += a.wts[tw * 8 + k] * a.ye[(int64_t)(tw * 8 + k) * HIDDEN + cc];
-        }
-#pragma unroll
-        for (int s2 = 0; s2 < HC; s2++) {
-            float inj = a.y ? 2.f * sigm(a.o_prev[tw * HC_O + HC_RANK + s2] * 0.25f) : 0.f;
-            hp[s2] = a.h_in[(int64_t)tw * HC * HIDDEN + s2 * HIDDEN + cc] + inj * yv;
-            nv[s2] = a.nw[s2 * HIDDEN + cc];
-        }
-    }
     if (tid == 0)
         while (ld_acquire(&a.cnt[4]) < n_down) __nanosleep(32);
     __syncthreads();
+    // h' was already combined and stored into h_out by hcs_down (rg == 0) before its fence
+    if (tw < T)
+#pragma unroll
+        for (int s2 = 0; s2 < HC; s2++) hp[s2] = __ldcg(a.h_out + (int64_t)tw * HC * HIDDEN + s2 * HIDDEN + cc);
     // the norm factors (thread = token x stream: its 4 chunks' sums of squares), loaded with the first batch below
     float4 sq = {0.f, 0.f, 0.f, 0.f};
     if (tid < T * HC) sq = __ldcg((const float4 *)(a.pss + (tid / HC) * HCS_NCH + (tid % HC) * 4));
@@ -1647,11 +1626,16 @@ __device__ void hcs_up(const HcArgs &a, int u, unsigned n_down, const HcArgs &a0
 #pragma unroll
                 for (int s2 = 0; s2 < HC; s2++) v += rrs[t][s2] * (pdv[k][s2].x + pdv[k][s2].y + pdv[k][s2].z + pdv[k][s2].w);
                 if (u == 0) a.o[t * HC_O + r] = v;
-                if (r < HC_RANK) lo[t][(r / 128) * HCU_PAD + r % 128] = silu(v * 0.25f);
+                if (r < HC_RANK) lof[t][r] = silu(v * 0.25f);
             }
         }
     }
     __syncthreads();
+    for (int t = 0; t < T; t++) {
+        float val = lof[t][tid], sc = warp_max(fabsf(val)) / 127.f;
+        loq[t][tid] = (int8_t)(sc > 0.f ? __float2int_rn(val / sc) : 0);
+        if (lane == 0) lod[t][w] = sc;
+    }
     // the last up item past its read resets the counters for the next launch (while the others run their up GEMV);
     // the workspace needs no reset: every value is stored, not accumulated
     __shared__ int last;
@@ -1661,19 +1645,22 @@ __device__ void hcs_up(const HcArgs &a, int u, unsigned n_down, const HcArgs &a0
         for (int g = 0; g < ng; g++) a0.cnt[4 + 4 * g] = 0;
         a0.cnt[0] = 0;
     }
-    const unsigned *qw = (const unsigned *)q;
     for (int t = 0; t < T; t++) {
-        const float4 *at = (const float4 *)&lo[t][half * HCU_PAD];
+        const int4 *at = (const int4 *)(loq[t] + half * 128);
+        const float *dt = lod[t] + half * 4;
         float sum = 0.f;
 #pragma unroll
         for (int b = 0; b < 4; b++) {
-            float sb = 0.f;
-#pragma unroll
-            for (int k = 0; k < 8; k++) {
-                float4 f = i8x4_f(qw[b * 8 + k]), x4 = at[b * 8 + k];
-                sb += f.x * x4.x + f.y * x4.y + f.z * x4.z + f.w * x4.w;
-            }
-            sum += sb * d[b];
+            int4 a0v = at[2 * b], a1v = at[2 * b + 1], w0 = q[2 * b], w1 = q[2 * b + 1];
+            int dot = __dp4a(w0.x, a0v.x, 0);
+            dot = __dp4a(w0.y, a0v.y, dot);
+            dot = __dp4a(w0.z, a0v.z, dot);
+            dot = __dp4a(w0.w, a0v.w, dot);
+            dot = __dp4a(w1.x, a1v.x, dot);
+            dot = __dp4a(w1.y, a1v.y, dot);
+            dot = __dp4a(w1.z, a1v.z, dot);
+            dot = __dp4a(w1.w, a1v.w, dot);
+            sum += (float)dot * (d[b] * dt[b]);
         }
         sum += __shfl_xor_sync(0xffffffff, sum, 1);
         if (half == 0) mix[t][st][c] = sum;
