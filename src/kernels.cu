@@ -1876,10 +1876,12 @@ __global__ void __launch_bounds__(DN_D) dn_window_k(const float *qkvz, const flo
 // serial work per thread; the output RMSNorm over the head's 128 columns is reduced across the cluster via DSMEM.
 #define DN_SPLIT 4
 #define DN_CW (DN_D / DN_SPLIT)   // columns per CTA
+template <bool PRE>
 __global__ void __cluster_dims__(DN_SPLIT, 1, 1) __launch_bounds__(DN_D)
 dn_window4_k(const float *qkvz, const float *ba, const float *conv_w, const float *conv_hist, const float *A, const float *dt_bias,
              const float *norm_w, float *S_g, float *rec, float *out, QX xq, int T, int write_state, float eps) {
-    PDL_ENTRY();
+    asm volatile("griddepcontrol.launch_dependents;");
+    if constexpr (!PRE) asm volatile("griddepcontrol.wait;" ::: "memory");
     namespace cg = cooperative_groups;
     cg::cluster_group cluster = cg::this_cluster();
     int h = blockIdx.x / DN_SPLIT, part = blockIdx.x % DN_SPLIT, tid = threadIdx.x, kh = h % DN_HK;
@@ -1888,12 +1890,32 @@ dn_window4_k(const float *qkvz, const float *ba, const float *conv_w, const floa
 #define DN_P(c) ((c) + (c) / 32)
     __shared__ float qs[MAXT][DN_P(DN_D)], ks[MAXT][DN_P(DN_D)];
     __shared__ float os[MAXT][DN_CW], ss[MAXT];
-    // conv + SiLU: thread tid computes q and k channel tid for all rows, and v for its column (4x redundant)
+    // for T <= 12, preload S, conv_w and conv_hist while dn_qkvz finishes (at T = 16 the wide GEMV fills the SMs)
+    float S[DN_D / 4];
+    const int k0 = kq * (DN_D / 4);
     int ch[3] = {kh * DN_D + tid, DN_HK * DN_D + kh * DN_D + tid, 2 * DN_HK * DN_D + h * DN_D + j};
+    float cw[3][4], chist[3][3];
+    if constexpr (PRE) {
+#pragma unroll
+        for (int k = 0; k < DN_D / 4; k++) S[k] = S_g[((int64_t)h * DN_D + k0 + k) * DN_D + j];
+#pragma unroll
+        for (int c = 0; c < 3; c++) {
+            cw[c][0] = conv_w[ch[c] * 4]; cw[c][1] = conv_w[ch[c] * 4 + 1];
+            cw[c][2] = conv_w[ch[c] * 4 + 2]; cw[c][3] = conv_w[ch[c] * 4 + 3];
+            chist[c][0] = conv_hist[0 * DN_CH + ch[c]];
+            chist[c][1] = conv_hist[1 * DN_CH + ch[c]];
+            chist[c][2] = conv_hist[2 * DN_CH + ch[c]];
+        }
+        asm volatile("griddepcontrol.wait;" ::: "memory");
+    }
+    // conv + SiLU: thread tid computes q and k channel tid for all rows, and v for its column (4x redundant)
     float val[3][MAXT];
     for (int c = 0; c < 3; c++) {
-        float w0 = conv_w[ch[c] * 4], w1 = conv_w[ch[c] * 4 + 1], w2 = conv_w[ch[c] * 4 + 2], w3 = conv_w[ch[c] * 4 + 3];
-        float x0 = conv_hist[0 * DN_CH + ch[c]], x1 = conv_hist[1 * DN_CH + ch[c]], x2 = conv_hist[2 * DN_CH + ch[c]];
+        float w0 = PRE ? cw[c][0] : conv_w[ch[c] * 4], w1 = PRE ? cw[c][1] : conv_w[ch[c] * 4 + 1];
+        float w2 = PRE ? cw[c][2] : conv_w[ch[c] * 4 + 2], w3 = PRE ? cw[c][3] : conv_w[ch[c] * 4 + 3];
+        float x0 = PRE ? chist[c][0] : conv_hist[0 * DN_CH + ch[c]];
+        float x1 = PRE ? chist[c][1] : conv_hist[1 * DN_CH + ch[c]];
+        float x2 = PRE ? chist[c][2] : conv_hist[2 * DN_CH + ch[c]];
         for (int t = 0; t < T; t++) {
             float x3 = qkvz[t * DN_LD + ch[c]];
             val[c][t] = silu(w0 * x0 + w1 * x1 + w2 * x2 + w3 * x3);
@@ -1922,10 +1944,10 @@ dn_window4_k(const float *qkvz, const float *ba, const float *conv_w, const floa
         ks[t][DN_P(tid)] = val[1][t] * rsqrtf(sk + 1e-6f);
     }
     __syncthreads();
-    float S[DN_D / 4];
-    const int k0 = kq * (DN_D / 4);
+    if constexpr (!PRE) {
 #pragma unroll
-    for (int k = 0; k < DN_D / 4; k++) S[k] = S_g[((int64_t)h * DN_D + k0 + k) * DN_D + j];
+        for (int k = 0; k < DN_D / 4; k++) S[k] = S_g[((int64_t)h * DN_D + k0 + k) * DN_D + j];
+    }
     for (int t = 0; t < T; t++) {
         float g = gate[t][0], dec = gate[t][1], beta = gate[t][2], kv = 0.f;
 #pragma unroll
@@ -1974,7 +1996,8 @@ extern "C" void k_dn_window_ref(const float *qkvz, const float *ba, const float 
 }
 extern "C" void k_dn_window(const float *qkvz, const float *ba, const float *conv_w, const float *conv_hist, const float *A,
                             const float *dt_bias, const float *norm_w, float *S, float *rec, float *out, QX xq, int T, int write_state, cudaStream_t st) {
-    launch(dn_window4_k, dim3(DN_HV * DN_SPLIT), dim3(DN_D), st, qkvz, ba, conv_w, conv_hist, A, dt_bias, norm_w, S, rec, out, xq, T, write_state, RMS_EPS);
+    auto k = T <= 12 ? dn_window4_k<true> : dn_window4_k<false>;
+    launch(k, dim3(DN_HV * DN_SPLIT), dim3(DN_D), st, qkvz, ba, conv_w, conv_hist, A, dt_bias, norm_w, S, rec, out, xq, T, write_state, RMS_EPS);
 }
 // conv history: hist (len rows) = last len rows of [hist; rows[0..n)] (rows have stride ld, the first ch channels)
 __global__ void conv_shift_k(float *hist, int len, const float *rows, int64_t ld, int ch, const int *n_keep) {
@@ -2009,26 +2032,30 @@ __global__ void commit_conv_k(CommitTab tab, const int *n_keep, int *pos) {
     for (int i = 0; i < len; i++) hist[i * 8192 + c] = buf[i];
 }
 // replay the first n accepted rows of a verify window into S (the window kernels left one record per row: k, v, decay,
-// beta); grid (head, layer), thread j owns column j of the head's state
+// beta); grid (head, layer), thread j owns column j of the head's state. Overlaps with commit_conv_k via PDL (neither
+// buffer aliases) and waits before exiting so k_embed sees *pos updated by commit_conv_k.
 __global__ void commit_dn_k(CommitTab tab, const int *n_keep) {
-    PDL_ENTRY();
+    asm volatile("griddepcontrol.launch_dependents;");
     int h = blockIdx.x, j = threadIdx.x, n = *n_keep;
-    float *S_g = tab.S[blockIdx.y];
-    const float *rec = tab.rec[blockIdx.y];
-    __shared__ float ks[DN_D];
-    float S[DN_D];
-    for (int k = 0; k < DN_D; k++) S[k] = S_g[((int64_t)h * DN_D + k) * DN_D + j];
-    for (int t = 0; t < n; t++) {
-        const float *r = rec + ((int64_t)t * DN_HV + h) * (2 * DN_D + 2);
-        __syncthreads();
-        ks[j] = r[j];
-        __syncthreads();
-        float dec = __expf(r[2 * DN_D]), beta = r[2 * DN_D + 1], kv = 0.f;
-        for (int k = 0; k < DN_D; k++) { S[k] *= dec; kv += S[k] * ks[k]; }
-        float delta = (r[DN_D + j] - kv) * beta;
-        for (int k = 0; k < DN_D; k++) S[k] += ks[k] * delta;
+    if (n > 0) {
+        float *S_g = tab.S[blockIdx.y];
+        const float *rec = tab.rec[blockIdx.y];
+        __shared__ float ks[DN_D];
+        float S[DN_D];
+        for (int k = 0; k < DN_D; k++) S[k] = S_g[((int64_t)h * DN_D + k) * DN_D + j];
+        for (int t = 0; t < n; t++) {
+            const float *r = rec + ((int64_t)t * DN_HV + h) * (2 * DN_D + 2);
+            __syncthreads();
+            ks[j] = r[j];
+            __syncthreads();
+            float dec = __expf(r[2 * DN_D]), beta = r[2 * DN_D + 1], kv = 0.f;
+            for (int k = 0; k < DN_D; k++) { S[k] *= dec; kv += S[k] * ks[k]; }
+            float delta = (r[DN_D + j] - kv) * beta;
+            for (int k = 0; k < DN_D; k++) S[k] += ks[k] * delta;
+        }
+        for (int k = 0; k < DN_D; k++) S_g[((int64_t)h * DN_D + k) * DN_D + j] = S[k];
     }
-    for (int k = 0; k < DN_D; k++) S_g[((int64_t)h * DN_D + k) * DN_D + j] = S[k];
+    asm volatile("griddepcontrol.wait;" ::: "memory");
 }
 extern "C" void k_commit(const CommitTab *tab, int replay, const int *n_keep, int *pos, cudaStream_t st) {
     launch(commit_conv_k, dim3(8192 / 256, tab->n_conv), dim3(256), st, *tab, n_keep, pos);

@@ -126,7 +126,8 @@ void forward(Model *m, int T, int write_state, int indexed) {
             // Gated DeltaNet: in-projection, then the window kernel (conv, norms, delta rule over the T rows from the
             // committed state; the state itself is written only when write_state), then the out-projection
             P("dn_qkvz", gemv(m, L->qkvz, T, L->qkvz_buf, DN_LD));
-            P("dn_window", k_dn_window(L->qkvz_buf, L->qkvz_buf + 12288, L->conv_w, L->conv_hist, L->A, L->dt_bias, L->ssm_norm, L->S, L->rec, m->dn_out, qx(m), T, write_state, st));
+            P("dn_window", k_dn_window(L->qkvz_buf, L->qkvz_buf + 12288, L->conv_w, L->conv_hist, L->A, L->dt_bias, L->ssm_norm,
+                                       L->S, write_state ? NULL : L->rec, m->dn_out, qx(m), T, write_state, st));
             input(m, m->dn_out, 4096, XM_NONE, 0, 4096);
             P("dn_out", gemv(m, L->ssm_out, T, m->y, 2048));
         } else {
