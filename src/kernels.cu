@@ -2401,7 +2401,9 @@ extern "C" void k_indexer(const float *iq, const void *bkc, const int *pos, floa
 // listed 4-key blocks per split: a QSA row lists at most IDX_TOP + 1, a dense row (n < 2052 keys) at most n / 4 + 1
 #define ATT_MAXKB 1088
 #define ATT_SMEM (8 * ATT_TB * 256 * 4 + ATT_KT * ATT_KW * 4 + ATT_KT * 256 * 2)
-__device__ __forceinline__ int att_nsplit(int n) { int s = (n + 127) / 128; return s < 1 ? 1 : s > ATT_SPLIT2 ? ATT_SPLIT2 : s; }
+// one split per 32 keys (one tile), at most ATT_SPLIT2: below 2K keys a split of 128 keys was a chain of 4 tiles on 2 x 8..16
+// CTAs (TBENCH ctx 1000: attention 21.7 -> 11.8 us a layer); from 2K keys on (QSA: 2048 listed keys) it is 64 either way
+__device__ __forceinline__ int att_nsplit(int n) { int s = (n + 31) / 32; return s < 1 ? 1 : s > ATT_SPLIT2 ? ATT_SPLIT2 : s; }
 template <int FMT>
 __global__ void __launch_bounds__(256) attn2_k(const float *q, KV kvc, const int *pos, const uint32_t *sel, int sw, int use_sel, float *part,
                                               int T) {
