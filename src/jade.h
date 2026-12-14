@@ -47,11 +47,11 @@ void k_df_rms(const float *x, int64_t ldx, const float *res, float *res_out, con
 void k_df_conv(const float *x, const float *d, const float *base, int side, float *out, int n, QX xq, cudaStream_t st);
 void k_df_conv_rms(const float *x, const float *d, const float *base, int side, const float *res, float *res_out, const float *w, float *out,
                    int n, QX xq, cudaStream_t st);
-void k_df_qk(float *qkv, int ld, int has_q, const float *q_norm, const float *k_norm, const int *pos, float *Kc, float *Vc, int n, cudaStream_t st);
-void k_df_attention(const float *qkv, int ld, const float *Kc, const float *Vc, const int *pos, float *part, float *out, int n, QX xq,
+void k_df_qk(float *qkv, int ld, int has_q, const float *q_norm, const float *k_norm, const int *pos, void *Kc, void *Vc, int n, cudaStream_t st);
+void k_df_attention(const float *qkv, int ld, const void *Kc, const void *Vc, const int *pos, float *part, float *out, int n, QX xq,
                     cudaStream_t st);
 size_t df_part_floats(int n);
-void k_df_attn_only(const float *qkv, int ld, const float *Kc, const float *Vc, const int *pos, float *part, int which, cudaStream_t st);
+void k_df_attn_only(const float *qkv, int ld, const void *Kc, const void *Vc, const int *pos, float *part, int which, cudaStream_t st);
 void k_df_topk(const float *logits, int vocab, const int *map, float *cv, int *ci, float *val, int *idx, int n, cudaStream_t st);
 void k_df_gemv4(QW W, QX xq, int T, float *y, int64_t ldy, cudaStream_t st);
 void k_df_gemv4_init(void);
@@ -68,7 +68,7 @@ typedef struct {
     QW fc, hproj, kv[DF_LAYERS], qkv[DF_LAYERS], o[DF_LAYERS], aconv[DF_LAYERS], mconv[DF_LAYERS], gu[DF_LAYERS], down[DF_LAYERS];
     float *hidden_norm, *norm, *in_norm[DF_LAYERS], *post_norm[DF_LAYERS], *q_norm[DF_LAYERS], *k_norm[DF_LAYERS], *abase[DF_LAYERS], *mbase[DF_LAYERS];
     void *A, *B;   // selector codebooks, bf16 [VOCAB][256]
-    float *Kc[DF_LAYERS], *Vc[DF_LAYERS];   // draft KV cache [DF_RING][2][128], by position mod DF_RING
+    uint16_t *Kc[DF_LAYERS], *Vc[DF_LAYERS];   // draft KV cache, bf16 [DF_RING][2][128], by position mod DF_RING
     float *taps, *craw, *c, *kvb, *x0, *res, *h, *t1, *t2, *d, *qkvb, *att, *gub, *out, *logits, *cv, *unary, *hid, *conf, *part;
     int *ci, *cand, *ids, *dpos, *path;
     cudaGraphExec_t graph;
