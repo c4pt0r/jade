@@ -243,32 +243,56 @@ int main(int argc, char **argv) {
     if (stat(s1, &st1) || stat(s2, &st2)) { fprintf(stderr, "no weights %s, %s\n", s1, s2); return 1; }
     static Model model;
     Model *m = &model;
+    m->serve = serve_mode;
+    int use_df = spec > 0 && (!strcmp(drafter, "dflash") || !strcmp(drafter, "hybrid"));
+    const char *qspec = getenv("QWEN4_QUANT") ? getenv("QWEN4_QUANT") : !strcmp(gq, "UD-Q4_K_XL") ? "exp=q4k,rt=q8" : "exp=q8,rt=q8";
     // context limit (QWEN4_MAX_CTX, rounded up to 1024) and the K/V format that fits it next to the weights and the prefill
-    // buffers. On 32 GB (the 5090): bf16 to 262144, int8 to 524288, 4-bit beyond. On a larger GPU (the RTX PRO 6000's
-    // 96 GB) the PLE table moves into VRAM and the K/V cache takes the most precise format that fits what is left
-    // (bf16 to the 2M limit there). QWEN4_KV=bf16|int8|q4 and QWEN4_PLE=vram|host override.
+    // buffers. On 32 GB (the 5090): bf16 to 262144, int8 to 524288, 4-bit beyond, stepped down when other processes hold
+    // part of VRAM. On a larger GPU (the RTX PRO 6000's 96 GB) the PLE table moves into VRAM and the K/V cache takes the
+    // most precise format that fits what is left (bf16 to the 2M limit there). QWEN4_KV=bf16|int8|q4 and QWEN4_PLE=vram|host
+    // override.
     m->max_ctx = getenv("QWEN4_MAX_CTX") ? atoi(getenv("QWEN4_MAX_CTX")) : CTX_DEFAULT;
     m->max_ctx = (m->max_ctx + 1023) / 1024 * 1024;
     if (m->max_ctx < 4096) m->max_ctx = 4096;
     if (m->max_ctx > CTX_LIMIT) m->max_ctx = CTX_LIMIT;
     size_t vram_free, vram_total;
     CK(cudaMemGetInfo(&vram_free, &vram_total));
+    size_t free_b = gpu_free_bytes();
     const int big = vram_total >= (size_t)48 << 30;
     m->ple_vram = getenv("QWEN4_PLE") ? !strcmp(getenv("QWEN4_PLE"), "vram") : big;
-    if (!big) {
+    if (getenv("QWEN4_KV")) {
+        const char *k = getenv("QWEN4_KV");
+        m->kvfmt = !strcmp(k, "int8") ? KV_I8 : !strcmp(k, "q4") ? KV_Q4 : KV_BF16;
+    } else if (!big) {
         m->kvfmt = m->max_ctx <= 262144 ? KV_BF16 : m->max_ctx <= 524288 ? KV_I8 : KV_Q4;
+        int pf_on = (!getenv("QWEN4_PREFILL") || atoi(getenv("QWEN4_PREFILL"))) && !getenv("QWEN4_FP32") &&
+                    (!getenv("QWEN4_INT8") || atoi(getenv("QWEN4_INT8")));
+        int pfc = getenv("QWEN4_PF_CHUNK") ? atoi(getenv("QWEN4_PF_CHUNK")) : 4096;
+        if (pfc > PF_MAXT) pfc = PF_MAXT;
+        if (pfc < 2 * MAXT) pfc = 2 * MAXT;
+        size_t wbytes = !strcmp(gq, "UD-Q4_K_XL")
+                      ? ((20582ULL + (strstr(qspec, "exp=q4k") ? 0 : 768ULL)) << 20)
+                      : (size_t)st1.st_size;
+        size_t base = wbytes + (m->ple_vram ? (size_t)st2.st_size : 0) + (size_t)m->max_ctx * 921 +
+                      (use_df ? (576ULL << 20) : 0) + (pf_on ? pf_bytes(m->max_ctx, pfc, use_df) : 0) +
+                      (serve_mode ? ((496ULL + (use_df ? 120ULL : 0)) << 20) : 0) + (640ULL << 20);
+        int fmt0 = m->kvfmt;
+        while (m->kvfmt < KV_Q4) {
+            size_t kvb = 20ULL * (size_t)m->max_ctx * (kv_code_bytes(m->kvfmt) + kv_scale_bytes(m->kvfmt));
+            if (base + kvb <= free_b) break;
+            m->kvfmt++;
+        }
+        if (m->kvfmt != fmt0)
+            fprintf(stderr, "VRAM %.1f GiB free: K/V %s -> %s (set QWEN4_KV to override)\n", free_b / 1073741824.0,
+                    (const char *[]){"bf16", "int8", "q4"}[fmt0], (const char *[]){"bf16", "int8", "q4"}[m->kvfmt]);
     } else {
         // what the K/V caches of the 10 attention layers may take: the device's free memory less the weights (the
         // first shard; about the same in VRAM once repacked), ~3 GB of buffers, drafter and graphs (measured: 28 GiB at
         // 256K bf16 with UD-Q4_K_XL, 5.4 GB of it K/V), and the PLE table (the second shard) when it goes into VRAM
-        const double room = (double)vram_free - (double)st1.st_size - 3e9 - (m->ple_vram ? (double)st2.st_size : 0);
+        const double room = (double)free_b - (double)st1.st_size - 3e9 - (m->ple_vram ? (double)st2.st_size : 0);
         m->kvfmt = KV_Q4;
         for (int f = KV_BF16; f < KV_Q4; f++)
             if (10.0 * 2 * m->max_ctx * (kv_code_bytes(f) + kv_scale_bytes(f)) <= room) { m->kvfmt = f; break; }
-    }
-    if (getenv("QWEN4_KV")) {
-        const char *k = getenv("QWEN4_KV");
-        m->kvfmt = !strcmp(k, "int8") ? KV_I8 : !strcmp(k, "q4") ? KV_Q4 : KV_BF16;
     }
     m->sw = m->max_ctx / 128;
     m->ss = m->max_ctx / 4;
@@ -302,13 +326,12 @@ int main(int argc, char **argv) {
     // and the router in Q8_0 (int8 path). QWEN4_QUANT="" keeps every tensor as in the file.
     // A larger file's experts (UD-Q6_K_XL: Q6_K) go to Q8_0 instead: next to lossless, and the prefill GEMMs take Q8_0 but
     // not Q6_K (prompts read ~27x slower with Q6_K experts)
-    parse_quant(getenv("QWEN4_QUANT") ? getenv("QWEN4_QUANT") : !strcmp(gq, "UD-Q4_K_XL") ? "exp=q4k,rt=q8" : "exp=q8,rt=q8");
+    parse_quant(qspec);
     load(m, s1, s2);
     fprintf(stderr, "loaded in %.1f s; context %d, K/V %s\n", now() - t0, m->max_ctx, (const char *[]){"bf16", "int8", "q4"}[m->kvfmt]);
     m->int8 = getenv("QWEN4_FP32") ? 0 : getenv("QWEN4_INT8") ? atoi(getenv("QWEN4_INT8")) : ~0;   // int8 activations + dp4a (default)
     m->fuse = getenv("QWEN4_NOFUSE") == NULL;
     m->noprefetch = getenv("QWEN4_NOPREFETCH") != NULL;
-    int use_df = spec > 0 && (!strcmp(drafter, "dflash") || !strcmp(drafter, "hybrid"));
     if (use_df) {
         // QWEN4_DF_WEIGHTS=orig|ft|<file>: the drafter checkpoint; orig (default) is RadixArk's, ft the same fine-tuned on
         // the target's own greedy outputs (taps as this engine computes them) over code, chat, reasoning and pi sessions

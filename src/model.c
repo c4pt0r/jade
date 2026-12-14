@@ -2,15 +2,46 @@
 // read (Q8_0 / Q6_K split into aligned planes, matrices that share an input stacked into one), optionally requantized
 // on the CPU first (QWEN4_QUANT, cached under <data>/requant/), and every activation buffer is allocated once at load:
 // nothing is allocated per request.
+#include <dlfcn.h>
 #include <math.h>
 #include <stdarg.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "jade.h"
 #include "requant.h"
 
 size_t vram_used;
+// Physical free VRAM on CUDA device 0. Queries NVML by PCI bus ID so CUDA_VISIBLE_DEVICES is respected and WSL2
+// reports real host-free VRAM rather than WDDM's virtualized 32 GB quota (which pages over PCIe once physical VRAM fills).
+size_t gpu_free_bytes(void) {
+    typedef struct { unsigned long long total, free, used; } NvmlMem;
+    static void *dev;
+    static int (*mem_fn)(void *, NvmlMem *);
+    static int init_done;
+    CK(cudaFree(0));
+    if (!init_done) {
+        init_done = 1;
+        void *h = dlopen("libnvidia-ml.so.1", RTLD_LAZY);
+        if (!h) h = dlopen("/usr/lib/wsl/lib/libnvidia-ml.so.1", RTLD_LAZY);
+        if (h) {
+            int (*nv_init)(void) = (int (*)(void))dlsym(h, "nvmlInit_v2");
+            int (*by_bus)(const char *, void **) = (int (*)(const char *, void **))dlsym(h, "nvmlDeviceGetHandleByPciBusId_v2");
+            int (*mfn)(void *, NvmlMem *) = (int (*)(void *, NvmlMem *))dlsym(h, "nvmlDeviceGetMemoryInfo");
+            char bus[32] = {0};
+            if (nv_init && by_bus && mfn && cudaDeviceGetPCIBusId(bus, sizeof bus, 0) == cudaSuccess &&
+                nv_init() == 0 && by_bus(bus, &dev) == 0)
+                mem_fn = mfn;
+        }
+    }
+    NvmlMem nm = {0};
+    if (mem_fn && mem_fn(dev, &nm) == 0 && nm.total > 0) return (size_t)nm.free;
+    size_t cf = 0, ct = 0;
+    CK(cudaMemGetInfo(&cf, &ct));
+    if (access("/dev/dxg", F_OK) == 0) return cf > (2ULL << 30) ? cf - (2ULL << 30) : 0;
+    return cf;
+}
 void *dalloc(size_t n) {
     void *p;
     CK(cudaMalloc(&p, n));
