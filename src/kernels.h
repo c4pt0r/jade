@@ -10,7 +10,7 @@
 #define HC_O 260        // down (256) + inject (4)
 #define RMS_EPS 1e-6f
 #define ROPE_DIM 64
-#define HC_TMAX 8       // widest window of the one-launch hyper-connection step (k_hc_step)
+#define HC_TMAX 8       // most rows of a group of the one-launch hyper-connection step (k_hc_step: two groups)
 #define MAXT 16         // max rows in one window (verify width / prefill chunk)
 #define MAXG (MAXT * 8) // max distinct experts in a window
 #define DN_LD 12352     // DeltaNet in-projection row: qkvz 12288 + beta/alpha 64

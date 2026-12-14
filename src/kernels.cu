@@ -1457,7 +1457,7 @@ __global__ void hc_norm_k(float *h, const float *y, const float *ye, const float
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// One whole hyper-connection step in one launch (windows of T <= HC_TMAX):
+// One whole hyper-connection step in one launch (windows of T <= 2 * HC_TMAX):
 //   h' = h + inject(o_prev) * y          (y: the layer output, or the MoE combine of sh / ye; or none)
 //   o  = down_inject(norm(h') * w)        [T][260]   (rows 256..259 are the next step's inject logits)
 //   x  = mean_s sigmoid(up(silu(o[:256] / 4)))_s * (norm(h') * w)_s, and its int8 copy
@@ -1707,8 +1707,9 @@ extern "C" int k_hc_step(const float *h_in, float *h_out, const float *y, const 
     static int nsm = 0;
     if (!nsm) cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, 0);
     int tg = (T + 1) / 2, ng = (T + tg - 1) / tg;   // (two groups measured faster from 2 rows on)
-    // (wider windows: hc_norm + hc_read measured as fast or faster; the up items' wait needs a spare SM)
-    if (T > HC_TMAX || HCS_NUP * ng >= nsm) return 0;
+    // every width: two groups of at most HC_TMAX rows (T = 12 / 16 measured -147 / -114 us a window against hc_norm +
+    // hc_read once the products went to dp4a); the up items' wait needs a spare SM
+    if (tg > HC_TMAX || HCS_NUP * ng >= nsm) return 0;
     HcArgs a = {h_in, h_out, y, ye, wts, logits, o_prev, nw, down, up, o, x, xq, ws, ws + (size_t)MAXT * 260 * HCS_NCH, cnt, T, tg, RMS_EPS};
     launch(hc_step_k, dim3(((down.rows + HCS_RG - 1) / HCS_RG * HCS_NCH + HCS_NUP) * ng), dim3(256), st, a);
     return 1;
