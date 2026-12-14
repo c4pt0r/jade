@@ -59,7 +59,7 @@ void hc_read(Model *m, QW down, QW up, float *o, int T) {
 // One hyper-connection step: h += inject(o_prev) * y, then x = hc_read(norm(h) * nw) through down/up. ysrc: 0 no write
 // (y = 0), 1 the layer output m->y, 2 the MoE combine of m->sh / m->ye.
 static void hc_step(Model *m, int ysrc, const float *o_prev, const float *nw, QW down, QW up, float *o, int T) {
-    if (m->fuse && down.type == QT_Q8_0 && up.type == QT_Q8_0 && down.rows <= 260) {
+    if (m->fuse && m->int8 && down.type == QT_Q8_0 && up.type == QT_Q8_0 && down.rows <= 260) {
         // the whole step in one launch (k_hc_step; measured faster at every width); h' goes to the other residual buffer
         float *hn = m->h == m->hbuf[0] ? m->hbuf[1] : m->hbuf[0];
         int done = 0;
@@ -126,7 +126,8 @@ void forward(Model *m, int T, int write_state, int indexed) {
             // Gated DeltaNet: in-projection, then the window kernel (conv, norms, delta rule over the T rows from the
             // committed state; the state itself is written only when write_state), then the out-projection
             P("dn_qkvz", gemv(m, L->qkvz, T, L->qkvz_buf, DN_LD));
-            P("dn_window", k_dn_window(L->qkvz_buf, L->qkvz_buf + 12288, L->conv_w, L->conv_hist, L->A, L->dt_bias, L->ssm_norm, L->S, L->rec, m->dn_out, qx(m), T, write_state, st));
+            P("dn_window", k_dn_window(L->qkvz_buf, L->qkvz_buf + 12288, L->conv_w, L->conv_hist, L->A, L->dt_bias, L->ssm_norm,
+                                       L->S, write_state ? NULL : L->rec, m->dn_out, qx(m), T, write_state, st));
             input(m, m->dn_out, 4096, XM_NONE, 0, 4096);
             P("dn_out", gemv(m, L->ssm_out, T, m->y, 2048));
         } else {

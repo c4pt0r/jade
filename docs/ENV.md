@@ -108,6 +108,7 @@ Three groups:
 | `QWEN4_MMA_MAXK` | 8192 | longest K for the tensor-core GEMV |
 | `QWEN4_NOMGU` / `QWEN4_NOMDN` | unset | no tensor-core MoE gate/up / down kernel |
 | `QWEN4_NOMOE_SMALL` | unset | no `moe_small_k` for T ≤ 4 |
+| `QWEN4_NOPOSTCK` | unset | `--serve`: do not save a post-decode recurrent checkpoint after generation (A/B) |
 | `QWEN4_CARVE` | driver | L1 / shared-memory carveout percent for every launch (100 measured slower) |
 
 ## Engine: measurement and debugging (tools)
