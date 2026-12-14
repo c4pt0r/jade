@@ -844,7 +844,6 @@ __global__ void __launch_bounds__(256) moe_gu_mmp_k(QW A, QW B, const Plan *plan
     unsigned long long *bar = (unsigned long long *)sm;
     float (*red)[8][8][8] = (float (*)[8][8][8])(sm + 128);
     uint8_t *stages = sm + 128 + 2 * 8 * 8 * 8 * 4;
-    asm volatile("griddepcontrol.launch_dependents;");
     const int w = threadIdx.x / WARP, lane = threadIdx.x % WARP, g = lane >> 2, t = lane & 3;
     if (threadIdx.x == 0) {
         for (int i = 0; i < MGU_S; i++) asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(mmp_s32(bar + i)) : "memory");
@@ -884,6 +883,7 @@ __global__ void __launch_bounds__(256) moe_gu_mmp_k(QW A, QW B, const Plan *plan
     };
     if (w == 0 && hs) issue(0);
     asm volatile("griddepcontrol.wait;" ::: "memory");
+    asm volatile("griddepcontrol.launch_dependents;");   // (only once the router is complete: see moe_small_k ROLE)
     ng = plan->n_groups;
     per = (ng * 128 + gridDim.x - 1) / gridDim.x;
     r0 = blockIdx.x * per;
@@ -981,7 +981,7 @@ __global__ void __launch_bounds__(256) moe_gu_mmp_k(QW A, QW B, const Plan *plan
 #define MDN_RS4 (288 + 32)
 #define MDN_RS8 (512 + 16)
 #define MDN_STAGE (32 * MDN_RS8 + 32 * (16 * 2 + 16))
-__global__ void __launch_bounds__(256) moe_dn_mmp_k(QW A, QW B, const Plan *plan, QX xq, float *ye, float *sh, int T) {
+__global__ void __launch_bounds__(256) moe_dn_mmp_k(QW A, QW B, const Plan *plan, QX xq, float *ye, float *sh, int T, int early) {
     extern __shared__ __align__(128) uint8_t sm[];
     unsigned long long *bar = (unsigned long long *)sm;
     float (*red)[8][8][8] = (float (*)[8][8][8])(sm + 128);
@@ -1020,14 +1020,18 @@ __global__ void __launch_bounds__(256) moe_dn_mmp_k(QW A, QW B, const Plan *plan
             cp(st + lane * MDN_RS4, A.w + row * 288, 288);
         }
     };
+    auto plan_issue = [&]() {
+        ng = plan->n_groups;
+        per = (ng * 64 + gridDim.x - 1) / gridDim.x;
+        r0 = blockIdx.x * per;
+        mine = hs + max(0, min(per, ng * 64 - r0));
+        if (w == 0)
+            for (int i = hs; i < MGU_S && i < mine; i++) issue(i);
+    };
     if (w == 0 && hs) issue(0);
+    if (early) plan_issue();   // the plan is final before the wait (k_moe_dn: gu_late), so the experts' tiles are too
     asm volatile("griddepcontrol.wait;" ::: "memory");
-    ng = plan->n_groups;
-    per = (ng * 64 + gridDim.x - 1) / gridDim.x;
-    r0 = blockIdx.x * per;
-    mine = hs + max(0, min(per, ng * 64 - r0));
-    if (w == 0)
-        for (int i = hs; i < MGU_S && i < mine; i++) issue(i);
+    if (!early) plan_issue();
     uint32_t a0[8], a2[8];
     float da[8], sa[8];
     int cur = -2;
@@ -1115,10 +1119,13 @@ __global__ void __launch_bounds__(256) moe_dn_mmp_k(QW A, QW B, const Plan *plan
 // takes R rows of one group at once (all R x K / 512 weight loads in flight together; the shared expert's, whose plan
 // is static, before the grid dependency wait) and reduce-scatters its R x NP sums. blockIdx.y: groups [0, T * 8) of
 // the routed plan (A, Q4_K), then the shared expert (B, Q8_0: input rows xs0 + i, output rows ys[i]).
-template <int R, int NP, int K>
+// ROLE 1 (gate/up): the successors may launch only once this kernel is past its PDL wait, i.e. once the router before
+// it is complete; so ROLE 2 (down, two launches later) may read the plan and load its experts' weights before its own
+// wait: the plan is final by then (MOE_EARLY).
+template <int R, int NP, int K, int ROLE>
 __global__ void __launch_bounds__(256) moe_small_k(QW A, QW B, const Plan *plan, QX xq, float *y, int64_t ldy, int xs0, float *ys,
                                                   int T) {
-    asm volatile("griddepcontrol.launch_dependents;");
+    if (ROLE != 1) asm volatile("griddepcontrol.launch_dependents;");
     constexpr int N = R * NP, KP = K / 512;   // sums per warp (a power of two <= 32), parts per lane
     const int lane = threadIdx.x % WARP, r0 = (blockIdx.x * 8 + threadIdx.x / WARP) * R;
     const bool shd = blockIdx.y == T * 8;
@@ -1129,11 +1136,12 @@ __global__ void __launch_bounds__(256) moe_small_k(QW A, QW B, const Plan *plan,
         for (int j = 0; j < R; j++)
 #pragma unroll
             for (int k = 0; k < KP; k++) load_part_q<QT_Q8_0>(B, r0 + j, lane + 32 * k, w[j][k], dw[j][k], mw[j][k]);
-    asm volatile("griddepcontrol.wait;" ::: "memory");
+    if (ROLE != 2) asm volatile("griddepcontrol.wait;" ::: "memory");
+    if (ROLE == 1) asm volatile("griddepcontrol.launch_dependents;");
     int np = T;
     if (!shd) {
         const int g = blockIdx.y;
-        if (g >= plan->n_groups) return;
+        if (g >= plan->n_groups) { if (ROLE == 2) asm volatile("griddepcontrol.wait;" ::: "memory"); return; }
         np = plan->np[g];
         const int64_t e = (int64_t)plan->expert[g] * A.rows;
 #pragma unroll
@@ -1141,6 +1149,7 @@ __global__ void __launch_bounds__(256) moe_small_k(QW A, QW B, const Plan *plan,
 #pragma unroll
             for (int k = 0; k < KP; k++) load_part_q<QT_Q4_K>(A, e + r0 + j, lane + 32 * k, w[j][k], dw[j][k], mw[j][k]);
     }
+    if (ROLE == 2) asm volatile("griddepcontrol.wait;" ::: "memory");
     float v[N];
 #pragma unroll
     for (int i = 0; i < N; i++) v[i] = 0.f;
@@ -1180,13 +1189,14 @@ __global__ void __launch_bounds__(256) moe_small_k(QW A, QW B, const Plan *plan,
         else y[(int64_t)plan->out_row[blockIdx.y][i] * ldy + r0 + j] = v[0];
     }
 }
-template <int R, int K>
+template <int R, int K, int ROLE>
 static void moe_small(const QW &A, const QW &B, const Plan *plan, QX xq, float *y, int64_t ldy, int xs0, float *ys, int T, cudaStream_t st) {
     dim3 grid(A.rows / (8 * R), T * 8 + 1);
-    if (T == 1) launch(moe_small_k<R, 1, K>, grid, dim3(256), st, A, B, plan, xq, y, ldy, xs0, ys, T);
-    else if (T == 2) launch(moe_small_k<R, 2, K>, grid, dim3(256), st, A, B, plan, xq, y, ldy, xs0, ys, T);
-    else launch(moe_small_k<R, 4, K>, grid, dim3(256), st, A, B, plan, xq, y, ldy, xs0, ys, T);
+    if (T == 1) launch(moe_small_k<R, 1, K, ROLE>, grid, dim3(256), st, A, B, plan, xq, y, ldy, xs0, ys, T);
+    else if (T == 2) launch(moe_small_k<R, 2, K, ROLE>, grid, dim3(256), st, A, B, plan, xq, y, ldy, xs0, ys, T);
+    else launch(moe_small_k<R, 4, K, ROLE>, grid, dim3(256), st, A, B, plan, xq, y, ldy, xs0, ys, T);
 }
+static int gu_late;   // the last k_moe_gu launch lets its successors start only past its PDL wait (moe_small_k ROLE 1)
 extern "C" int k_moe_dn(QW A, QW B, const Plan *plan, QX xq, float *ye, float *sh, int T, cudaStream_t st) {
     static int off = getenv("QWEN4_NOMDN") != NULL;
     static int nosmall = getenv("QWEN4_NOMOE_SMALL") != NULL;   // A/B: below T = 4 the dp4a pair, T = 4 the kernel below
@@ -1194,7 +1204,8 @@ extern "C" int k_moe_dn(QW A, QW B, const Plan *plan, QX xq, float *ye, float *s
     // up to 4 rows the row-batched dp4a kernel (TBENCH T=2 / 3 / 4: -50 / -200 / -180 us against the dp4a pair and the
     // tensor-core kernel below); from 5 rows the tensor-core kernel (T=6 / 8: 50 / 115 us faster)
     if (T <= 4 && !nosmall) {
-        moe_small<4, 512>(A, B, plan, xq, ye, 2048, T * 8, sh, T, st);
+        if (gu_late) moe_small<4, 512, 2>(A, B, plan, xq, ye, 2048, T * 8, sh, T, st);
+        else moe_small<4, 512, 0>(A, B, plan, xq, ye, 2048, T * 8, sh, T, st);
         return 1;
     }
     if (T < 4) return 0;
@@ -1207,17 +1218,19 @@ extern "C" int k_moe_dn(QW A, QW B, const Plan *plan, QX xq, float *ye, float *s
         cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, 0);
         grid = (occ < 1 ? 1 : occ) * nsm;
     }
-    launch_smem(moe_dn_mmp_k, dim3(grid), dim3(256), smem, st, A, B, plan, xq, ye, sh, T);
+    launch_smem(moe_dn_mmp_k, dim3(grid), dim3(256), smem, st, A, B, plan, xq, ye, sh, T, gu_late);
     return 1;
 }
 extern "C" int k_moe_gu(QW A, QW B, const Plan *plan, QX xq, float *gu, int T, cudaStream_t st) {
     static int off = getenv("QWEN4_NOMGU") != NULL;
+    gu_late = 0;
     if (off || T > 8 || A.type != QT_Q4_K || B.type != QT_Q8_0 || A.cols != 2048 || A.rows != 1024 || B.rows != 1024 || B.cols != 2048) return 0;
     static int nosmall = getenv("QWEN4_NOMOE_SMALL") != NULL;
     // 1-2 rows: the row-batched dp4a kernel (TBENCH T=1 / 2: -30 us each; T=3 / 4: +55 / +80 us); the shared expert's
     // rows are gu rows T * 8 + i
     if (T <= 2 && !nosmall) {
-        moe_small<2, 2048>(A, B, plan, xq, gu, 1024, 0, gu + (int64_t)T * 8 * 1024, T, st);
+        moe_small<2, 2048, 1>(A, B, plan, xq, gu, 1024, 0, gu + (int64_t)T * 8 * 1024, T, st);
+        gu_late = 1;
         return 1;
     }
     const int smem = 128 + 2 * 8 * 8 * 8 * 4 + MGU_S * MGU_STAGE;
@@ -1230,6 +1243,7 @@ extern "C" int k_moe_gu(QW A, QW B, const Plan *plan, QX xq, float *gu, int T, c
         grid = (occ < 1 ? 1 : occ) * nsm;
     }
     launch_smem(moe_gu_mmp_k, dim3(grid), dim3(256), smem, st, A, B, plan, xq, gu, T);
+    gu_late = 1;
     return 1;
 }
 template <int TYPE, int NW, int S, bool WIDE>
