@@ -74,7 +74,10 @@ Every checkpoint holds only the recurrent state; the attention K/V below it is t
 while the cache still holds its tokens and was computed with the same prefill cuts (where runs started and ended: the
 rounding depends on them). So a request served from a shared prefix gives the ids the same request gives on a fresh
 engine (which cuts at the same `ck`). A later turn served from its conversation's checkpoint is cut there too and can
-round differently from a fresh run of its whole prompt, as can the same ids sent with other `ck` positions.
+round differently from a fresh run of its whole prompt, as can the same ids sent with other `ck` positions. A turn
+served from a post-generation checkpoint continues state and K/V that decode windows computed, which no prefill
+reproduces: it repeats when the whole session is replayed in order (on any engine), not when its prompt is sent alone
+to a fresh one. `QWEN4_NOPOSTCK=1` turns the post-generation checkpoint off.
 
 ## Repeatability
 The draft-window policy, the prompt-lookup index and the draft vocabulary start afresh with every `G`, so a request

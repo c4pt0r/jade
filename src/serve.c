@@ -9,7 +9,9 @@
 // the rest (attention / indexer K/V are positional and stay valid below it; the draft K/V ring does while fewer than
 // DF_RING - 2048 positions were written past it, else drafts are worse for the first 2048 new positions). A request
 // that reused a slot writes its own checkpoint back into that slot (the conversation moved on), any other into the
-// least recently used.
+// least recently used. After the reply a second checkpoint holds prompt + reply (in another slot), so the next turn of a
+// conversation prefills only its new message; that state comes from decode windows, so such a turn repeats when the
+// session is replayed, not when its prompt is prefilled whole on a fresh engine.
 // Shared prefixes: ck= names prompt positions that other sessions share (the end of the system prompt and tools). The
 // prefill stops at each one past the restored position and saves it into a prefix slot, kept apart from the
 // conversations' LRU, so that a new session restores it and prefills only its own part. It is reused under the same
@@ -131,7 +133,7 @@ void serve(Model *m, int spec, int use_df) {
     int *kv = malloc((size_t)m->max_ctx * 4), kv_n = 0;   // the tokens whose attention / indexer K/V the cache holds, from position 0
     int kv_nimg = 0;                          // ... and the images among them, by content hash
     // ... and how: kv_at[c] is the hash chain of the prefill cuts (0 = c_0 < c_1 < .. = c) that wrote kv[0, c) when c
-    // is one of them, else 0. The prefill's rounding depends on where its runs start and end, so a slot is restored
+    // is one of them, else 0 (a reply's decoded run counts as a cut -c: see the post-decode checkpoint). The prefill's rounding depends on where its runs start and end, so a slot is restored
     // only onto K/V computed with the same cuts as its state, not merely from the same tokens.
     uint64_t *kv_at = calloc((size_t)m->max_ctx + 1, 8);
     uint64_t kv_ihash[IMG_MAX];
@@ -328,7 +330,12 @@ void serve(Model *m, int spec, int use_df) {
             if (stop) { reason = "stop"; break; }
         }
         double t2 = now();
-        if (nkeep > 0 && kv_n > np && !getenv("QWEN4_NOPOSTCK")) {   // commit the last window's emitted rows and checkpoint the post-decode state
+        // The post-decode checkpoint (QWEN4_NOPOSTCK=1: off): commit the last pass's emitted rows now, as the next pass
+        // would have, and save prompt + reply into a conversation slot other than the prompt's own (which a later turn
+        // that drops the reasoning, or a regenerated reply, still restores). Its state and the K/V below it come from
+        // decode windows, so a turn restored from it repeats when the session is replayed, not on one prefill of its
+        // whole prompt on a fresh engine; kv_at marks the decoded run with a cut no prefill makes (-kv_n).
+        if (nkeep > 0 && kv_n > np && !getenv("QWEN4_NOPOSTCK")) {
             CK(cudaMemcpyAsync(m->nkeep, &nkeep, 4, cudaMemcpyHostToDevice, m->st));
             commit(m, 0);
             kv_at[kv_n] = chain = srv_chain(chain, -kv_n);

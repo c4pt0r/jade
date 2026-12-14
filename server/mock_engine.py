@@ -4,7 +4,8 @@ Each request answers with a scripted reply: the text after the last `MOCK:` in t
 Qwen4's tokenizer, control-token text included, then <|im_end|>; without `MOCK:` it answers "mock reply". A prompt
 whose last assistant turn already holds the start of the script (a forced call's opening) gets the rest of it. Tokens go out
 in passes of up to PASS ids, PASS_MS apart, so cancel and streaming behave as with the engine. The prefix checkpoints
-are modelled too: `reused` is the longest kept prompt that the new one strictly extends.
+are modelled too: `reused` is the longest kept sequence that the new prompt strictly extends, the prompt itself and,
+after the reply, prompt + emitted ids (the engine's post-reply checkpoint).
 
     MOCK_CTX=<n>        the max_ctx it announces (default 32768)
     MOCK_PASS=<n>       ids per T line (default 3)
@@ -109,6 +110,9 @@ def main() -> None:
                 reason = "context"
                 break
             time.sleep(PASS_MS / 1e3)
+        gen = reply[:emitted]
+        if gen:                                     # the post-reply checkpoint: prompt + what was emitted
+            kept = [k for k in kept if k != ids + gen][-(CHECKPOINTS - 1):] + [ids + gen]
         out(f"E id={rid} reason={reason} reused={reused} prompt={len(ids)} prefill_ms={(t1 - t0) * 1e3:.1f} "
             f"gen={emitted} gen_ms={(time.time() - t1) * 1e3:.1f}")
 

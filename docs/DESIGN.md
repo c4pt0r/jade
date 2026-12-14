@@ -95,7 +95,9 @@ prompt and tools.
 
 - **Prefix checkpoints.** After every prefill the recurrent state (DeltaNet states, conv rows, indexer key rings) is
   saved with its tokens; attention K/V stays in the cache, positional. The next turn restores the checkpoint and
-  prefills only the new tokens.
+  prefills only the new tokens. A second checkpoint after the reply covers the generated tokens too, which the next
+  turn sends back as part of its prompt: it prefills only the new message (a 2K-token reply: turn-2 TTFT ~70 → ~14 ms).
+  That state comes from decode windows, so such a turn is reproduced by replaying the session, not by a fresh prefill.
 - **Shared-prefix slots.** The server tells the engine where the system prompt and tools end (`ck=`); the engine
   stops the prefill there and keeps that state in slots of its own, with the drafter's context. A new pi session's
   first turn: 132 → 35 ms to first token.

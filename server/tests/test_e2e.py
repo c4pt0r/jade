@@ -231,7 +231,9 @@ class E2ETest(unittest.TestCase):
                          "tool_calls": m["tool_calls"]},
                         {"role": "tool", "tool_call_id": m["tool_calls"][0]["id"], "content": "a\nb\n"}]
         st, b2 = self.s.post({"messages": msgs2, "tools": tools})
-        self.assertEqual(b2["usage"]["prompt_tokens_details"]["cached_tokens"], b1["usage"]["prompt_tokens"])
+        # the post-reply checkpoint: the second turn re-renders the reply byte for byte, so prompt + reply are reused
+        self.assertEqual(b2["usage"]["prompt_tokens_details"]["cached_tokens"],
+                         b1["usage"]["prompt_tokens"] + b1["usage"]["completion_tokens"])
 
     def test_shared_prefix_positions(self):
         """ck= marks the end of the system turns, and the common part with a recent system prompt that differs."""

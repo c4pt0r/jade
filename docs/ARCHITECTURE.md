@@ -155,7 +155,12 @@ positional and stay in the cache. A new prompt restores the longest checkpoint t
    prefill's rounding depends on them),
 4. has the same images, by content hash,
 
-and prefills only the rest. 4 conversation slots (LRU; a request that reused a slot writes back into it) and 3
+and prefills only the rest. The checkpoint after the prompt is joined by one after the reply (prompt + emitted tokens:
+the last pass's rows are committed once the reply ends), so the next turn of a conversation, which sends the reply back,
+prefills only its new message. For condition 3 the reply counts as a cut of its own that no prefill makes: its state
+and K/V come from decode windows, so such a turn repeats when the session is replayed, not when its prompt is
+prefilled whole (`QWEN4_NOPOSTCK=1` turns it off, for bit-identity checks against a fresh engine). 4 conversation slots
+(LRU; a request that reused a slot writes back into it; the post-reply checkpoint goes to another one) and 3
 shared-prefix slots: the server names the end of the system prompt and tools (`ck=`), the engine stops the prefill
 there and saves a prefix checkpoint that also keeps the drafter's K/V of the 2048 positions below it. A new pi session
 then prefills only its own message (first-turn TTFT 132 → 35 ms) and drafts exactly as a cold start would.
