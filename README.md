@@ -1,5 +1,7 @@
 # jade
 
+<p align="center"><img src="docs/img/poster.png" alt="jade: decode 664 tok/s on reasoning replies, 1,209 on edits, 540 on chat, on one RTX 5090" width="540"></p>
+
 jade runs **Qwen4-35B-A3B on a single NVIDIA RTX 5090** behind an OpenAI-compatible API. It is tuned for one user at
 a time, such as a coding agent working through a long session: it keeps the time to each token short rather than
 serving many users at once. It is a C/CUDA inference engine with a small Python server in front of it, and no
@@ -168,7 +170,8 @@ image input and for a locally fine-tuned draft model (`QWEN4_DF_WEIGHTS=ft`, if 
 
 ## Performance
 
-Measured on one machine (RTX 5090, driver 580, CUDA 13.4) on 2026-12-12, with the published draft model. The numbers
+Measured on one machine (RTX 5090, driver 580, CUDA 13.4) with the published draft model: generation speed on
+2026-12-14 at commit 3d0a4a7, the rest on 2026-12-12. The numbers
 depend on the prompts, the draft model and the machine's state (clocks, temperature): read them as one machine's
 figures, not guarantees. How they were measured, and the raw data: [docs/BENCHMARKING.md](docs/BENCHMARKING.md),
 [bench/results/](bench/results/).
@@ -177,11 +180,11 @@ figures, not guarantees. How they were measured, and the raw data: [docs/BENCHMA
 
 | kind of reply | tokens/s |
 |---|---|
-| reasoning (thinking on) | 612 |
-| chat | 507 |
-| edits (replies that copy from the context) | 1192 |
+| reasoning (thinking on) | 664 |
+| chat | 540 |
+| edits (replies that copy from the context) | 1209 |
 
-Without speculative decoding the engine generates 334 tokens/s.
+Without speculative decoding the engine generates 386 tokens/s.
 
 **Prefill** (reading the prompt), tokens/s, with nothing cached, through the server path, 2 runs averaged:
 
