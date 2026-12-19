@@ -560,3 +560,45 @@ Video input is refused (the template's `<|video|>`, frame sampling and the video
 - **Validation**: FP4 activations rule out per-prompt logit agreement with a reference (section 3); checks are
   statistical (perplexity, KL over 20K positions) plus exact kernel tests.
 - **sm_120 only**, like the rest of jade (`sm_120a` for the Glimmer kernels).
+
+## 17. Final comparison
+
+A same-session rerun of all four engines on the 5090 (2026-12-18, ~25 minutes), so that thermal and clock state cannot
+explain the differences: jade, vLLM, muse-inference, llama.cpp, then the same order again, then a no-draft round, then
+a third round of jade and vLLM (jade's TTFT and 32K decode moved by more than 3% between rounds 1 and 2). Each engine runs
+its phase-0 best configuration (vLLM nightly NVFP4 + DFlash 15 with the PR #75696 model file; muse-inference NVFP4 +
+DFlash 15; llama.cpp Q4_K + DFlash-2 n-max 7) and jade runs this branch's NVFP4 path with the INT4 drafter, defaults.
+glimmer_bench.py unchanged; the 32K decode is a ~32.7K-token prompt then 400 tokens (`bench/longctx_decode.py`).
+Everything (per round, GPU power and clocks, VRAM, the scripts) is in `~/glimmer/results/summary-final.md` and `~/glimmer/final/`.
+
+Mean of the rounds (decode tok/s; no-draft = plain greedy decode, one round):
+
+| | think | chat | edit | TTFT 4K | 16K | 64K | no-draft think / chat / edit | 32K decode |
+|---|---|---|---|---|---|---|---|---|
+| **jade** | **257.1** | **185.7** | **449.6** | **348 ms** | **1.50 s** | **7.57 s** | **105.0 / 103.2 / 103.0** | **242.2** |
+| vLLM | 229.5 | 164.8 | 354.5 | 412 ms | 1.80 s | 9.02 s | 81.9 / 80.5 / 73.3 | 117.9 |
+| muse-inference | 212.2 | 152.9 | 343.5 | 397 ms | 1.68 s | 8.56 s | 88.9 / 87.5 / 86.7 | - |
+| llama.cpp | 211.3 | 145.3 | 320.8 | 947 ms | 3.80 s | 16.70 s | 90.3 / 88.6 / 87.0 | - |
+| jade's margin | +12.0% | +12.7% | +26.8% | 14% faster | 12% faster | 13% faster | +16% / +16% / +18% | 2.05x |
+
+(Margins are against the best other engine per column: vLLM for decode and the 32K decode, muse for TTFT, llama.cpp
+for no-draft decode.)
+
+- Phase 3's numbers reproduce: 257 / 186 / 450 and 341-351 ms / 1.47-1.52 s / 7.42-7.65 s. Decode varies by 0.2% or less
+  between rounds for every engine; TTFT by up to 3.6% for jade (round 1 on a cold GPU at 69 C, rounds 2-3 within 0.7%),
+  2% for the others. The 32K decode varies with the prompt's nonce (the text, and with it the acceptance): 208-294 tok/s
+  a request for jade, 107-135 for vLLM.
+- Plain decode is 103-105 tok/s, 16-18% above llama.cpp, the fastest other one without drafting; vLLM is slowest without drafting (73-82).
+- At 32K jade keeps its short-context decode speed, while vLLM's halves (229 -> 118 tok/s).
+  jade's TTFT at 32.7K is 3.31 s against vLLM's 3.92 s.
+- Power: 445-490 W at 2780-2850 MHz SM for every engine on short-context decode (jade 451-478 W, vLLM 445-455 W); jade's 32K
+  decode reaches the 575 W limit (~550 W mean, SM 2390-2580 MHz). Per joule jade is still ahead (think 0.55 tok/J against
+  vLLM's 0.51; 32K 0.44 against 0.26). Peak VRAM: jade 21.5 GiB, llama.cpp 20.3, vLLM 29.6 and muse 30.4 (both
+  reserve the card up front).
+- Quality: the 3 code questions are answered correctly by all four engines, and every decode output is coherent. jade's
+  DFlash output equals its plain greedy output on all 12 decode prompts (vLLM 0 / 12, muse 0 / 12, llama.cpp 7 / 12).
+  jade's NVFP4 text differs from the Q4_K engines' (FP4 activations, section 3), at equivalent quality: KL against BF16
+  0.0313 for NVFP4, 0.0326 for Q4_K.
+
+jade wins every speed metric measured. Where it does not lead: peak VRAM (llama.cpp's Q4_K is 1.2 GiB smaller) and
+power (at short context it draws ~3-5% more than vLLM, though it gets more tokens per joule; at 32K it runs at the power limit).
