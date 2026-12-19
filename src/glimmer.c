@@ -153,6 +153,7 @@ static void gl_buffers(GModel *m) {
     m->tokens = dalloc((size_t)m->max_ctx * 4);
     m->pos = dalloc(4);
     m->pos_tmp = dalloc(4);
+    m->pa_cnt = dalloc(4);
     m->samp = dalloc(sizeof(SampleP));   // zero: greedy
     m->tap_r0 = 1 << 30;
     m->att_ns = gl_att_ns_max(m);
@@ -520,7 +521,8 @@ static void gl_forward_nv(GModel *m, int T, int pf) {
         else GP("qkvg", gn_gemvh(L->nqkvg, m->xh, T, m->qkvg, GL_QKVG, qys, st));
         GP("qk_prep", gl_qk_prep(m->qkvg, qys, L->q_norm, L->k_norm, m->pos, L->local, L->K, L->V, L->ring, m->qh, T, none, st));
         const int ns = pf ? 1 : L->local ? GL_ATT_SPLIT_LOCAL : m->att_ns, tps = pf ? 1 << 24 : L->local ? GL_ATT_TPS_LOCAL : GL_ATT_TPS_GLOBAL;
-        GP(L->local ? "attn_local" : "attn_global", gl_attn_splits(m->qh, L->K, L->V, L->ring, m->pos, L->local, ns, tps, m->part, T, none, st));
+        if (pf && !att_ref) GP(L->local ? "attn_local" : "attn_global", gl_pf_attention(m->qh, L->K, L->V, L->ring, m->pos, L->local, m->part, T, m->pa_cnt, st));
+        else GP(L->local ? "attn_local" : "attn_global", gl_attn_splits(m->qh, L->K, L->V, L->ring, m->pos, L->local, ns, tps, m->part, T, none, st));
         GP("merge", gl_merge_h(m->part, ns, m->qkvg, qys, m->xh, T, st));
         if (pf) GP("o_proj", gn_gemmh(L->no, m->xh, T, m->y, GL_HID, st));
         else GP("o_proj", ny = gn_gemvh(L->no, m->xh, T, m->y, GL_HID, yys, st));

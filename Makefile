@@ -13,9 +13,9 @@ B = build
 comma = ,
 HOST = main model forward image prefill drafter policy serve prof tools glimmer glimmer_draft glimmer_serve
 LIBS = gguf requant safet
-CUDA_SRC = kernels prefill_kernels drafter_kernels glimmer_kernels glimmer_gemv glimmer_nv4
+CUDA_SRC = kernels prefill_kernels drafter_kernels glimmer_kernels glimmer_gemv glimmer_nv4 glimmer_pfattn
 # the Glimmer kernels use sm_120a-only instructions (block-scaled FP4 mma, e2m1 / e4m3 conversions)
-GL_CUDA = glimmer_kernels glimmer_gemv glimmer_nv4
+GL_CUDA = glimmer_kernels glimmer_gemv glimmer_nv4 glimmer_pfattn
 OBJ = $(HOST:%=$(B)/%.o) $(LIBS:%=$(B)/%.o) $(CUDA_SRC:%=$(B)/%.o)
 
 all: jade qwen4

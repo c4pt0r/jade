@@ -263,6 +263,49 @@ int main() {
         }
         printf("%-34s XF4: max |dq - x| / block max = %.3f (<= 0.167); XH: max rel err %.2e, max |h| %.3f (<= 0.25)\n", "gl_norm_out", e4, eh, hm);
     }
+    // prefill attention: T rows at position p0 over fp16 K / V caches, against a double softmax (local and global)
+    for (int local = 0; local < 2; local++) {
+        const int p0 = 2500, T = 300, ring = local ? GL_WIN + 4096 : 4096, n = p0 + T;
+        __half *q = (__half *)malloc((size_t)T * GL_NH * GL_HD * 2), *K = (__half *)malloc((size_t)ring * GL_KVD * 2),
+               *V = (__half *)malloc((size_t)ring * GL_KVD * 2);
+        for (int i = 0; i < T * GL_NH * GL_HD; i++) q[i] = __float2half(frnd() * 3.f);
+        for (int i = 0; i < ring * GL_KVD; i++) { K[i] = __float2half(frnd() * 2.f); V[i] = __float2half(frnd() * 5.f); }
+        int *dpos;
+        unsigned *cnt;
+        float *part;
+        CK(cudaMalloc(&dpos, 4)); CK(cudaMalloc(&cnt, 4)); CK(cudaMalloc(&part, (size_t)T * GL_NH * (GL_HD + 2) * 4));
+        CK(cudaMemcpy(dpos, &p0, 4, cudaMemcpyHostToDevice));
+        __half *dq = up(q, (size_t)T * GL_NH * GL_HD), *dK = up(K, (size_t)ring * GL_KVD), *dV = up(V, (size_t)ring * GL_KVD);
+        for (int which = 0; which < 2; which++) {
+        if (which) gl_pf_attention(dq, dK, dV, ring, dpos, local, part, T, cnt, 0);
+        else gl_attn_splits(dq, dK, dV, ring, dpos, local, 1, 1 << 24, part, T, GlPf{NULL, 0}, 0);
+        CK(cudaDeviceSynchronize());
+        float *o = (float *)malloc((size_t)T * GL_NH * (GL_HD + 2) * 4);
+        CK(cudaMemcpy(o, part, (size_t)T * GL_NH * (GL_HD + 2) * 4, cudaMemcpyDeviceToHost));
+        double err = 0, mag = 0;
+        for (int t = 0; t < T; t += 7)
+            for (int h = 0; h < GL_NH; h++) {
+                const int pt = p0 + t, lt = local ? (pt - GL_WIN + 1 > 0 ? pt - GL_WIN + 1 : 0) : 0, g = h / 16;
+                double *sc = (double *)malloc((size_t)(pt - lt + 1) * 8), mx = -1e300, den = 0;
+                for (int k = lt; k <= pt; k++) {
+                    double d = 0;
+                    for (int i = 0; i < GL_HD; i++)
+                        d += (double)__half2float(q[((size_t)t * GL_NH + h) * GL_HD + i]) * __half2float(K[((size_t)(k % ring) * GL_NKV + g) * GL_HD + i]);
+                    sc[k - lt] = d / sqrt(128.0);
+                    mx = fmax(mx, sc[k - lt]);
+                }
+                for (int k = lt; k <= pt; k++) den += exp(sc[k - lt] - mx);
+                for (int i = 0; i < GL_HD; i++) {
+                    double num = 0;
+                    for (int k = lt; k <= pt; k++) num += exp(sc[k - lt] - mx) * __half2float(V[((size_t)(k % ring) * GL_NKV + g) * GL_HD + i]);
+                    const double ref = num / den, got = o[((size_t)t * GL_NH + h) * (GL_HD + 2) + i];
+                    err = fmax(err, fabs(ref - got)); mag = fmax(mag, fabs(ref));
+                }
+                free(sc);
+            }
+        printf("%-34s %s p0 %d T %d: max |err| / max |o| = %.3e\n", which ? "gl_pf_attention" : "gl_attn_splits (decode kernel)", local ? "local " : "global", p0, T, err / mag);
+        }
+    }
     printf("done\n");
     return 0;
 }

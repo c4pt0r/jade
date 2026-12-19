@@ -143,6 +143,9 @@ void gl_attn_splits(const void *qh, const void *Kc, const void *Vc, int ring, co
 void gl_attention_ref(const void *qh, const void *Kc, const void *Vc, int ring, const int *pos, int local, float *part,
                       const float *qkvg, QX xq, float *out, int T, cudaStream_t st);
 void gl_softcap(float *logits, int64_t n, cudaStream_t st);
+// glimmer_pfattn.cu: the prefill chunk's attention (one split, for gl_merge_h)
+void gl_pf_attention(const void *qh, const void *Kc, const void *Vc, int ring, const int *pos, int local, float *part, int T,
+                     unsigned *counter, cudaStream_t st);
 void gl_nll(const float *logits, const int *target, int rows, float *nll, int *top1, cudaStream_t st);
 void gl_rownorm(const float *h, int T, float *out, cudaStream_t st);
 void gl_set_int(int *p, int v, cudaStream_t st);
@@ -207,6 +210,7 @@ typedef struct {
     void *qh;                    // fp16 queries after norm / RoPE [rows][32][128]
     QX xq, hq;                   // int8 activations: the matmul input; the SwiGLU output (prefill)
     int *tokens, *pos, *out_tok;
+    unsigned *pa_cnt;            // gl_pf_attention's work counter
     Plan *plan[MAXT + 1];        // identity plans for the dense GEMVs
     int host_pos;
     SampleP *samp;               // device: the running request's sampling (k_sample)
