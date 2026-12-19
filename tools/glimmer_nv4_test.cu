@@ -115,7 +115,42 @@ static void gh_debug(float *y) {   // GLIMMER_NV4_DEBUG: where gn_gemmh's errors
     printf("y[0][0..3] %g %g %g %g\n", h[0], h[1], h[2], h[3]);
     double s0 = 0; for (int c = 0; c < K; c++) s0 += wv[c] * xv[c]; printf("ref[0][0] %g\n", s0);
 }
+// GLIMMER_NV4_BENCH=T: the prefill GEMMs at the model's shapes (random data), median of 10
+static void bench(int T) {
+    auto mkw = [](int rows, int cols, int perm) {
+        NW w = {rows, cols, NULL, 1e-3f, perm};
+        CK(cudaMalloc(&w.w, (size_t)rows * NW_LD(cols)));
+        CK(cudaMemset(w.w, 0x23, (size_t)rows * NW_LD(cols)));
+        return w;
+    };
+    NW gu = mkw(2 * GL_FF, GL_HID, 0), dn = mkw(GL_HID, GL_FF, 0), qkvg = mkw(GL_QKVG, GL_HID, 1), o = mkw(GL_HID, GL_QD, 1);
+    XF4 x4, h4;
+    XH xh;
+    CK(cudaMalloc(&x4.q, (size_t)T * GL_HID / 2)); CK(cudaMalloc(&x4.s, (size_t)T * GL_HID / 16)); CK(cudaMalloc(&x4.r, T * 4));
+    CK(cudaMalloc(&h4.q, (size_t)T * GL_FF / 2)); CK(cudaMalloc(&h4.s, (size_t)T * GL_FF / 16)); CK(cudaMalloc(&h4.r, T * 4));
+    CK(cudaMalloc(&xh.h, (size_t)T * GL_HID * 2)); CK(cudaMalloc(&xh.r, T * 4));
+    CK(cudaMemset(x4.q, 0x31, (size_t)T * GL_HID / 2)); CK(cudaMemset(x4.s, 0x38, (size_t)T * GL_HID / 16));
+    CK(cudaMemset(h4.q, 0x31, (size_t)T * GL_FF / 2)); CK(cudaMemset(h4.s, 0x38, (size_t)T * GL_FF / 16));
+    CK(cudaMemset(xh.h, 0x11, (size_t)T * GL_HID * 2));
+    float *y;
+    CK(cudaMalloc(&y, (size_t)T * GL_QKVG * 4));
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0); cudaEventCreate(&e1);
+    auto tm = [&](const char *name, double flop, auto f) {
+        float ms[10];
+        for (int i = 0; i < 3; i++) f();
+        for (int i = 0; i < 10; i++) { cudaEventRecord(e0); f(); cudaEventRecord(e1); cudaEventSynchronize(e1); cudaEventElapsedTime(&ms[i], e0, e1); }
+        for (int i = 1; i < 10; i++) for (int j = i; j > 0 && ms[j] < ms[j - 1]; j--) { float t = ms[j]; ms[j] = ms[j - 1]; ms[j - 1] = t; }
+        printf("%-12s T %5d: %8.3f ms  %7.1f TFLOPS\n", name, T, ms[5], flop / ms[5] / 1e9);
+    };
+    tm("gate_up", 2.0 * T * 2 * GL_FF * GL_HID, [&] { gn_gemm4_swiglu(gu, x4, T, 100.f, h4, 0); });
+    tm("down", 2.0 * T * GL_HID * GL_FF, [&] { gn_gemm4(dn, h4, T, y, GL_HID, 0); });
+    tm("qkvg", 2.0 * T * GL_QKVG * GL_HID, [&] { gn_gemmh(qkvg, xh, T, y, GL_QKVG, 0); });
+    tm("o_proj", 2.0 * T * GL_HID * GL_QD, [&] { gn_gemmh(o, xh, T, y, GL_HID, 0); });
+    CK(cudaGetLastError());
+}
 int main() {
+    if (getenv("GLIMMER_NV4_BENCH")) { bench(atoi(getenv("GLIMMER_NV4_BENCH"))); return 0; }
     double *wv, *xv;
     float *y;
     CK(cudaMalloc(&y, (size_t)64 << 20));

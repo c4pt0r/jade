@@ -356,7 +356,7 @@ __device__ __forceinline__ int swz128(int r, int c) { return r * 128 + 16 * (c ^
 // rows 32 wm .. (m16 tiles 0, 1) and the same up rows (2, 3); the epilogue forms silu(gate) up and quantizes it to
 // NVFP4 along the features (16 features = one m16 tile) with the static global scale gs into `out`.
 // ---------------------------------------------------------------------------------------------------------------
-#define G4_NS 3
+#define G4_NS 2
 #define G4_A 0
 #define G4_B 16384
 #define G4_AS 24576
@@ -521,7 +521,7 @@ extern "C" void gn_gemm4_swiglu(NW W, XF4 x, int T, float gs, XF4 out, cudaStrea
 // cp.async. 8 warps as 4 x 2, warp tile 64 x 64; per 16 values 4 x 8 fp16 mmas, the A fragments dequantized from the
 // permuted codes (gn_perm) of an ldmatrix x4 (rows g, g + 8: blocks 0, 1 and 2, 3) times the blocks' scales.
 // ---------------------------------------------------------------------------------------------------------------
-#define GH_NS 3
+#define GH_NS 2
 #define GH_A 0          // [256][32] codes
 #define GH_B 8192       // [128][128] fp16 tokens
 #define GH_AS 24576     // [256][4] scales
