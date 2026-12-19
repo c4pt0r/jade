@@ -311,5 +311,5 @@ class Vision:
             for p in pics:
                 f.write(struct.pack("<II", p.gh, p.gw))
             for r in rows:
-                f.write(r.contiguous().view(torch.int16).numpy().tobytes())
+                f.write(memoryview(r.contiguous().view(torch.int16).numpy()).cast("B"))   # no copy of the rows
         return path
