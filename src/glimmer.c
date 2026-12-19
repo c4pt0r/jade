@@ -454,10 +454,11 @@ static int gl_tbench(GModel *m, int iters) {
 // Drafts: a prompt-lookup match of 8+ tokens is verified as is (pol_lookup sizes it), otherwise DFlash-2 proposes 15
 // tokens and pol_window picks how many to verify from their confidences and the fixed window cost table below.
 // ---------------------------------------------------------------------------------------------------------------
-// verify window cost (ms) by width, RTX 5090, short context (GLIMMER_TBENCH, gl_gemv): the policy's fixed table, to
-// which the draft's cost is added (output must not depend on timing: docs/DEVELOPMENT.md)
-static const double gl_cost[MAXT + 1] = {0, 10.22, 10.26, 10.37, 10.52, 10.68, 10.83, 11.06, 11.35, 11.71, 11.85, 11.91, 12.13, 12.42,
-                                         12.54, 12.70, 12.86};
+// verify window cost (ms) by width, RTX 5090, short context, with the drafter's context K/V (GLIMMER_TBENCH with
+// --draft): the policy's fixed table, to which the draft's cost is added (output must not depend on timing:
+// docs/DEVELOPMENT.md)
+static const double gl_cost[MAXT + 1] = {0, 10.07, 10.08, 10.21, 10.38, 10.56, 10.71, 10.93, 11.18, 11.69, 11.83, 11.89, 12.10, 12.32,
+                                         12.46, 12.59, 12.75};
 #define GL_DRAFT_MS 1.85
 void gl_pol_init(Policy *p) {
     pol_init(p);
