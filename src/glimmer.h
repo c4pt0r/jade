@@ -185,6 +185,7 @@ typedef struct {
     QX xq, cq;                   // the draft block's int8 activations; the context rows' (c)
     float *craw, *kvb, *x0, *res, *h, *t1, *t2, *d, *qkvb, *att, *gub, *out, *logits, *cv, *unary, *hid, *conf, *part;
     void *qh;
+    XH xh;                       // NVFP4 target: the 15 candidate rows for its lm_head
     int *ci, *cand, *ids, *dpos, *path;
     cudaGraphExec_t graph;
     double ms;                   // measured cost of one draft (the window policy adds it to every window)

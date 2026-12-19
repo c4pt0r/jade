@@ -255,7 +255,32 @@ static NW nv_mat(int n, const char **names, const int *qk, int perm) {
     if (perm) gn_perm(w.w, rows, (int)cols, 0);
     return w;
 }
-// the vocabulary's strings from tokenizer.json (model.vocab and added_tokens), for printing tokens
+// a JSON string's contents at p (just after its opening quote) unescaped into *o (advanced); returns the position just
+// after the closing quote
+static const char *jstr(const char *p, char **o) {
+    char *d = *o;
+    while (*p && *p != '"') {
+        if (*p != '\\') { *d++ = *p++; continue; }
+        p++;
+        const char c = *p++;
+        if (c != 'u') { *d++ = c == 'n' ? '\n' : c == 't' ? '\t' : c == 'r' ? '\r' : c == 'b' ? '\b' : c == 'f' ? '\f' : c; continue; }
+        char hx[5] = {p[0], p[1], p[2], p[3], 0};
+        unsigned cp = (unsigned)strtoul(hx, NULL, 16);
+        p += 4;
+        if (cp >= 0xD800 && cp < 0xDC00 && p[0] == '\\' && p[1] == 'u') {   // a surrogate pair
+            char lo[5] = {p[2], p[3], p[4], p[5], 0};
+            cp = 0x10000 + ((cp - 0xD800) << 10) + ((unsigned)strtoul(lo, NULL, 16) - 0xDC00);
+            p += 6;
+        }
+        if (cp < 0x80) *d++ = (char)cp;
+        else if (cp < 0x800) { *d++ = (char)(0xC0 | cp >> 6); *d++ = (char)(0x80 | (cp & 63)); }
+        else if (cp < 0x10000) { *d++ = (char)(0xE0 | cp >> 12); *d++ = (char)(0x80 | ((cp >> 6) & 63)); *d++ = (char)(0x80 | (cp & 63)); }
+        else { *d++ = (char)(0xF0 | cp >> 18); *d++ = (char)(0x80 | ((cp >> 12) & 63)); *d++ = (char)(0x80 | ((cp >> 6) & 63)); *d++ = (char)(0x80 | (cp & 63)); }
+    }
+    *o = d;
+    return *p ? p + 1 : p;
+}
+// the vocabulary's strings from tokenizer.json (model.vocab, then added_tokens), for printing tokens
 static char *nv_vocab_buf;
 static void nv_vocab(GModel *m, const char *dir) {
     char path[1024];
@@ -270,44 +295,27 @@ static void nv_vocab(GModel *m, const char *dir) {
     fclose(f);
     nv_vocab_buf = malloc(n + 1);
     char *o = nv_vocab_buf;
-    // a JSON string at p (after its quote) unescaped into o; returns the position after the closing quote
-    #define JSTR(p) ({ const char *q_ = (p); char *s_ = o; while (*q_ && *q_ != '"') { \
-        if (*q_ != '\\') { *o++ = *q_++; continue; } q_++; char c_ = *q_++; \
-        if (c_ == 'u') { unsigned cp_ = (unsigned)strtoul((char[5]){q_[0], q_[1], q_[2], q_[3], 0}, NULL, 16); q_ += 4; \
-            if (cp_ >= 0xD800 && cp_ < 0xDC00 && q_[0] == '\\' && q_[1] == 'u') { \
-                unsigned lo_ = (unsigned)strtoul((char[5]){q_[2], q_[3], q_[4], q_[5], 0}, NULL, 16); q_ += 6; cp_ = 0x10000 + ((cp_ - 0xD800) << 10) + (lo_ - 0xDC00); } \
-            if (cp_ < 0x80) *o++ = (char)cp_; else if (cp_ < 0x800) { *o++ = (char)(0xC0 | cp_ >> 6); *o++ = (char)(0x80 | (cp_ & 63)); } \
-            else if (cp_ < 0x10000) { *o++ = (char)(0xE0 | cp_ >> 12); *o++ = (char)(0x80 | ((cp_ >> 6) & 63)); *o++ = (char)(0x80 | (cp_ & 63)); } \
-            else { *o++ = (char)(0xF0 | cp_ >> 18); *o++ = (char)(0x80 | ((cp_ >> 12) & 63)); *o++ = (char)(0x80 | ((cp_ >> 6) & 63)); *o++ = (char)(0x80 | (cp_ & 63)); } } \
-        else *o++ = c_ == 'n' ? '\n' : c_ == 't' ? '\t' : c_ == 'r' ? '\r' : c_ == 'b' ? '\b' : c_ == 'f' ? '\f' : c_; } \
-        s_; })
     const char *v = strstr(js, "\"vocab\"");
     if (v && (v = strchr(v, '{'))) {
-        v++;
-        while (*v) {
+        for (v++;;) {
             while (*v && *v != '"' && *v != '}') v++;
             if (*v != '"') break;
-            const char *p = v + 1;
-            char *str = JSTR(p);
-            int len = (int)(o - str);
-            while (*p && *p != '"') p++;   // (JSTR stopped at the closing quote)
-            p++;
+            char *str = o;
+            const char *p = jstr(v + 1, &o);
             while (*p == ':' || *p == ' ') p++;
             const long id = strtol(p, (char **)&v, 10);
-            if (id >= 0 && id < GL_VOCAB) { m->vocab_str[id] = str; m->vocab_len[id] = len; }
-            while (*v == ',' || *v == ' ' || *v == '\n') v++;
+            if (id >= 0 && id < GL_VOCAB) { m->vocab_str[id] = str; m->vocab_len[id] = (int)(o - str); }
         }
     }
-    for (const char *a = strstr(js, "\"added_tokens\""); a && (a = strstr(a, "\"id\":"));) {
+    const char *a = strstr(js, "\"added_tokens\""), *e = a ? strchr(a, ']') : NULL;
+    while (a && (a = strstr(a, "\"id\":")) && a < e) {   // (the array's entries hold no ']')
         const long id = strtol(a + 5, NULL, 10);
         const char *c = strstr(a, "\"content\":");
         if (!c) break;
-        c = strchr(c + 10, '"') + 1;
-        char *str = JSTR(c);
+        char *str = o;
+        a = jstr(strchr(c + 10, '"') + 1, &o);
         if (id >= 0 && id < GL_VOCAB) { m->vocab_str[id] = str; m->vocab_len[id] = (int)(o - str); }
-        a = c;
     }
-    #undef JSTR
     free(js);
 }
 static void gl_load_nv(GModel *m, const char *dir) {

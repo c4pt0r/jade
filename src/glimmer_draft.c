@@ -121,7 +121,7 @@ GDrafter *gd_load(GModel *m, const char *path) {
              gguf_int(&d->g, "dflash.block_size", 0) == GD_BLOCK && gguf_int(&d->g, "dflash.selector_rank", 0) == GD_RANK &&
              gguf_int(&d->g, "dflash.selector_top_k", 0) == GD_TOPK && gguf_int(&d->g, "dflash.conv_kernel_size", 0) == 2 &&
              gguf_int(&d->g, "dflash.conv_group_size", 0) == 16 && gguf_int(&d->g, "dflash.attention.sliding_window", 0) == GL_WIN &&
-             fabs(gguf_float(&d->g, "dflash.rope.freq_base", 0) - gguf_float(&m->g, "muse-glimmer.rope.freq_base_swa", 0)) < 1e-3 &&
+             fabs(gguf_float(&d->g, "dflash.rope.freq_base", 0) - (m->nv ? 500000.0 : gguf_float(&m->g, "muse-glimmer.rope.freq_base_swa", 0))) < 1e-3 &&
              gguf_ints(&d->g, "dflash.target_layers", tl, 8) == GD_NTAP;
     for (int k = 0; ok && k < GD_NTAP; k++) ok = tl[k] == 2 + 12 * k;   // inputs of layers 2, 14, .., 50: outputs of 1, 13, .., 49
     if (!ok) { fprintf(stderr, "%s: not the Muse Glimmer 1.5 DFlash-2 drafter this build knows\n", path); exit(1); }
@@ -171,7 +171,8 @@ GDrafter *gd_load(GModel *m, const char *path) {
     d->att = dalloc(B * GL_QD * 4); d->gub = dalloc(B * 2 * GL_FF * 4); d->out = dalloc(B * GL_HID * 4);
     d->qh = dalloc(B * GD_NQ * GL_HD * 2);
     d->part = dalloc((size_t)GD_NS * B * GD_NQ * (GL_HD + 2) * 4);
-    d->logits = dalloc((size_t)(B - 1) * GL_VOCAB * 4);
+    d->logits = dalloc((size_t)(B - 1) * GL_VOCAB * 4 * (m->nv ? 2 : 1));   // NVFP4: lm_head's two K slices
+    if (m->nv) { d->xh.h = dalloc(B * GL_HID * 2); d->xh.r = dalloc(B * 4); }
     const int nch = (GL_VOCAB + 2047) / 2048;   // k_df_topk's stage-1 chunks
     d->cv = dalloc((B - 1) * nch * GD_TOPK * 4); d->ci = dalloc((B - 1) * nch * GD_TOPK * 4);
     d->unary = dalloc((B - 1) * GD_TOPK * 4); d->cand = dalloc((B - 1) * GD_TOPK * 4); d->hid = dalloc((B - 1) * GD_RANK * 4);
@@ -224,7 +225,8 @@ static void gd_block(GModel *m) {
     const int B = GD_BLOCK;
     const int64_t ys = (int64_t)MAXT * GL_HID;
     GemvOpt ep = {1};
-    DP("embed", gd_embed(m->embed, d->ids, d->x0, B, st));
+    if (m->nv) DP("embed", gn_embed(m->nembed, d->ids, NULL, d->x0, B, 0, st));
+    else DP("embed", gd_embed(m->embed, d->ids, d->x0, B, st));
     DP("norm", gd_rms(d->x0, 1, 0, d->res, d->in_norm[0], d->h, d->xq, B, st));
     for (int i = 0; i < GD_L; i++) {
         GdCache c = {{d->Kc[i]}, {d->Vc[i]}, {d->k_norm[i]}};
@@ -248,7 +250,11 @@ static void gd_block(GModel *m) {
     // candidates: the target head on the 15 mask rows (int8 rows 1 .. 15 of xq), top 16 each; then the selector
     QX x15 = qx_off(d->xq, 1, GL_HID);
     DP("hproj", k_gemv(d->hproj, m->plan[B - 1], 1, B - 1, XM_NONE, NULL, 0, x15, d->hid, GD_RANK, 0, ep, st));
-    DP("lm_head", gl_gemv(m->lm_head, x15, B - 1, d->logits, GL_VOCAB, 0, st));
+    if (m->nv) {   // the NVFP4 target's lm_head (W4A16): the 15 final-norm rows as fp16, two K slices added
+        DP("lm_head", gn_rows_h(d->out + GL_HID, GL_HID, GL_HID, d->xh, B - 1, st);
+           gn_gemvh(m->nlm_head, d->xh, B - 1, d->logits, GL_VOCAB, (int64_t)(B - 1) * GL_VOCAB, st);
+           gn_add_parts(d->logits, (int64_t)(B - 1) * GL_VOCAB, d->logits + (size_t)(B - 1) * GL_VOCAB, st));
+    } else DP("lm_head", gl_gemv(m->lm_head, x15, B - 1, d->logits, GL_VOCAB, 0, st));
     DP("topk", k_df_topk(d->logits, GL_VOCAB, NULL, d->cv, d->ci, d->unary, d->cand, B - 1, st));
     DP("select", gd_select(d->unary, d->cand, d->hid, d->A, d->B, d->ids, d->path, d->conf, st));
 }
