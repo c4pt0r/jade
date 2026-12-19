@@ -295,7 +295,7 @@ __device__ __forceinline__ uint32_t pack_h2(float a, float b) {
 }
 __global__ void __launch_bounds__(256) gl_attn_k(const __half *q, const __half *Kc, const __half *Vc, int ring, const int *pos, int local,
                                                 int tps, float *part, int T, GlPf pf) {
-    __shared__ __align__(16) __half Ks[AT_KT * AT_LD], Vs[AT_KT * AT_LD];
+    __shared__ __align__(16) __half Kb[2][AT_KT * AT_LD], Vb[2][AT_KT * AT_LD];   // two tile buffers (cp.async, one ahead)
     PDL_LAUNCH();
     gl_prefetch(pf, (blockIdx.z * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x, gridDim.x * gridDim.y * gridDim.z);
     PDL_WAIT();
@@ -312,6 +312,19 @@ __global__ void __launch_bounds__(256) gl_attn_k(const __half *q, const __half *
     const int t = t0 + w;
     const bool valid = t < T;
     const int pt = p0 + t, lt = local ? max(0, pt - (GL_WIN - 1)) : 0;
+    // tile kt's K and V into buffer b: 16-byte cp.async per thread, zero-filled outside the block's keys lo .. hi (V must
+    // not be NaN under p = 0)
+    auto stage = [&](int kt, int b) {
+        for (int i = threadIdx.x; i < 2 * AT_KT * 16; i += blockDim.x) {
+            const int which = i / (AT_KT * 16), r = i % (AT_KT * 16), key = r / 16, c = r % 16, kp = kt * AT_KT + key;
+            const bool in = kp <= hi && kp >= lo;
+            const __half *src = (which ? Vc : Kc) + ((int64_t)((in ? kp : 0) % ring) * GL_NKV + gkv) * GL_HD + c * 8;
+            const uint32_t dst = (uint32_t)__cvta_generic_to_shared((which ? Vb[b] : Kb[b]) + key * AT_LD + c * 8);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(dst), "l"(src), "r"(in ? 16 : 0) : "memory");
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    if (kbeg < kend) stage(kbeg, 0);
     uint32_t qa[8][4];
     if (valid) {
         const __half *qb = q + ((int64_t)t * GL_NH + gkv * 16) * GL_HD;
@@ -329,16 +342,14 @@ __global__ void __launch_bounds__(256) gl_attn_k(const __half *q, const __half *
     float mrow[2] = {-INFINITY, -INFINITY}, lrow[2] = {0.f, 0.f};
     const float sc = 1.4426950408889634f * 0.08838834764831845f;   // log2(e) / sqrt(128)
     for (int kt = kbeg; kt < kend; kt++) {
-        const int kb = kt * AT_KT;
-        __syncthreads();   // every warp is done with the previous tile
-        for (int i = threadIdx.x; i < 2 * AT_KT * 16; i += blockDim.x) {
-            const int which = i / (AT_KT * 16), r = i % (AT_KT * 16), key = r / 16, c = r % 16, kp = kb + key;
-            uint4 val = make_uint4(0, 0, 0, 0);   // keys outside the block's range: zeros (V must not be NaN under p = 0)
-            if (kp <= hi && kp >= lo) val = *(const uint4 *)((which ? Vc : Kc) + ((int64_t)(kp % ring) * GL_NKV + gkv) * GL_HD + c * 8);
-            *(uint4 *)((which ? Vs : Ks) + key * AT_LD + c * 8) = val;
-        }
-        __syncthreads();
-        if (!valid || kb > pt || kb + AT_KT - 1 < lt) continue;   // no key of this tile for this row (warp-uniform)
+        const int kb = kt * AT_KT, b = (kt - kbeg) & 1;
+        if (kt + 1 < kend) {   // the next tile into the other buffer (free: the barrier at the end of the last step)
+            stage(kt + 1, b ^ 1);
+            asm volatile("cp.async.wait_group 1;" ::: "memory");
+        } else asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();   // tile kt is in buffer b for every thread
+        const __half *Ks = Kb[b], *Vs = Vb[b];
+        if (!valid || kb > pt || kb + AT_KT - 1 < lt) { __syncthreads(); continue; }   // no key of this tile for this row (warp-uniform)
         float sv[4][4];
 #pragma unroll
         for (int n = 0; n < 4; n++) {
@@ -394,6 +405,7 @@ __global__ void __launch_bounds__(256) gl_attn_k(const __half *q, const __half *
                 mma_f16(acc[2 * nn + 1], a, b2, b3);
             }
         }
+        __syncthreads();   // every warp is done with buffer b before it is staged again
     }
     if (!valid) return;
 #pragma unroll

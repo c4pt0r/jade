@@ -48,7 +48,7 @@ Three groups:
 | `--ppl` | perplexity of the prompt under teacher forcing (tool) |
 | `--dfeval START` | offline DFlash2 acceptance on the prompt from position START (tool; as `tools/reference/dflash_ref.py`) |
 | `-h`, `--help` | usage |
-| `--model FILE.gguf` | another model, chosen by the file's GGUF architecture: `muse-glimmer` (Muse Glimmer 1.5, [GLIMMER.md](GLIMMER.md)). Takes `--ids`, `-n`, `--dump`, `--ppl` and the `GLIMMER_*` settings below |
+| `--model FILE.gguf` | another model, chosen by the file's GGUF architecture: `muse-glimmer` (Muse Glimmer 1.5, [GLIMMER.md](GLIMMER.md)). Takes `--ids`, `-n`, `--dump`, `--ppl`, `--draft FILE` (the DFlash-2 drafter GGUF), `--spec` (speculative CLI loop), `--nolookup`, `--serve` and the `GLIMMER_*` settings below |
 
 ## Project
 
@@ -153,6 +153,29 @@ The Muse Glimmer 1.5 path ([GLIMMER.md](GLIMMER.md)) reads its own settings; the
 | `GLIMMER_RESID_OUT` | unset | file: the residual itself, [53][prompt][6656] fp32; short prompts only (*debug*) |
 | `GLIMMER_PROF` | 0 | 1: the decode loop runs without its graph and times every kernel group with events, printing a table per step (*tool*) |
 | `GLIMMER_IDS_OUT` | unset | file: the prompt and the generated ids, comma-separated (*tool*) |
+| `GLIMMER_DRAFT` | unset | the DFlash-2 drafter GGUF (`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`) when `--draft` is not given |
+| `GLIMMER_NOSPEC` | unset | `--serve`: plain decoding, one row a pass (*A/B*: output is identical, only slower) |
+| `GLIMMER_NOLOOKUP` | unset | `--serve`: no prompt-lookup drafts, DFlash-2 only (*A/B*) |
+| `GLIMMER_SPEC_FIXED` | 0 | k > 0: verify k DFlash-2 drafts every pass instead of the window policy's choice (*A/B*, acceptance measurements) |
+| `GLIMMER_NOPOSTCK` | unset | `--serve`: no checkpoint after the reply (prompt + reply) |
+| `GLIMMER_SERVE_STATS` | unset | `--serve`: a line per request on stderr: passes, tokens a pass, draft and verify ms (*tool*) |
+| `GLIMMER_TEMP`, `GLIMMER_SEED` | 0, 0 | `--spec`: sampling temperature and seed (default greedy) (*tool*) |
+| `GLIMMER_GQ` | 1 | 0: decode windows on jade's generic `k_gemv` instead of `gl_gemv` (*A/B*) |
+| `GLIMMER_PF` | `16,32,8,8,8` | MB of the next GEMV's weights that the small kernels of a window prefetch into L2: o_proj (QK prep), gate/up (attention), more gate/up (the norm after o_proj), down (SwiGLU), the next q/k/v/gate (the norm after down); `0`: none |
+| `GLIMMER_DF_CONVQ` | `q4k` | the drafter's conv kernel projections (BF16 in the file): `q8` keeps them as Q8_0 on `k_gemv` (*A/B*) |
+| `GLIMMER_TBENCH` | 0 | N: after the prompt's prefill, time each verify window width N times (graph, median) and exit; `GLIMMER_TBENCH_T=1,8,16` picks the widths, `GLIMMER_TPROF=1` adds each width's kernel groups (events) (*tool*) |
+| `GLIMMER_SKIP` | unset | comma-separated kernel groups (`norms`, `attn_local`, `attn_global`, `qk_prep`, `swiglu_q`, `qkvg`, `o_proj`, `gate_up`, `down`, `lm_head`) not launched: their cost in the graph, by difference (*tool*; the output is garbage) |
+| `GLIMMER_DPROF` | unset | drafts run uncaptured with each kernel group timed; a table at exit (*tool*) |
+| `GLIMMER_PASSPROF` | unset | `--spec`: wall time a pass against the verify graphs' GPU time (*tool*) |
+
+Server settings for Muse Glimmer (`server/glimmer_chat.py`):
+
+| variable | default | meaning |
+|---|---|---|
+| `JADE_FAMILY` | `qwen4` | `glimmer`: the engine is `jade --model FILE.gguf --serve` (give it with `JADE_ENGINE_CMD`), prompts use Glimmer's chat format |
+| `JADE_GLIMMER_REF` | `ref/glimmer` | the chat template, tokenizer and generation config |
+| `JADE_GLIMMER_EFFORT` | `high` | reasoning effort of a request that names none (low / medium / high / xhigh; off reads as low) |
+| `JADE_GLIMMER_DATE` | today | the template's "Current date" (fix it to make prompts repeat across days) |
 
 ## Server: the other settings
 
