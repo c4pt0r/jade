@@ -155,12 +155,34 @@ void parse_quant(const char *spec) {
         if (p) p++;
     }
 }
+// host scratch buffers reused from one matrix to the next (slot 0: a stacked matrix, 1: its requantized copy), pinned:
+// a fresh malloc per matrix is a fresh mapping whose every page faults on first touch (~35 GB of weights pass
+// through these at load), and a pinned source lets the upload DMA directly instead of through the driver's
+// pageable staging. Grown as needed (the largest matrix: one layer's expert stack), and given back by scratch_free
+// once the last stacked matrix is up, before the pinned PLE table is allocated.
+static uint8_t *scratch_p[2];
+static size_t scratch_cap[2];
+static uint8_t *scratch(int slot, size_t n) {
+    if (n > scratch_cap[slot]) {
+        if (scratch_p[slot]) CK(cudaFreeHost(scratch_p[slot]));
+        CK(cudaHostAlloc((void **)&scratch_p[slot], n, cudaHostAllocDefault));
+        scratch_cap[slot] = n;
+    }
+    return scratch_p[slot];
+}
+static void scratch_free(void) {
+    for (int slot = 0; slot < 2; slot++) {
+        if (scratch_p[slot]) CK(cudaFreeHost(scratch_p[slot]));
+        scratch_p[slot] = NULL;
+        scratch_cap[slot] = 0;
+    }
+}
 // rows of type `from` -> type `to` (rows of `cols` values), in parallel; cached by name
 static uint8_t *requant(const char *name, int from, int to, const uint8_t *src, int64_t rows, int64_t cols) {
     size_t rb = ggml_row_bytes(to, cols), total = rows * rb;
     char path[600];
     snprintf(path, sizeof path, "%s/%s/%s-%d.bin", model_dir, requant_dir, name, to);
-    uint8_t *dst = malloc(total);
+    uint8_t *dst = scratch(1, total);
     FILE *f = fopen(path, "rb");
     if (f) {
         size_t got = fread(dst, 1, total, f);
@@ -195,7 +217,7 @@ static QW mat_cat_g(Model *m, int group, int n, const GTensor **t) {
         if (t[k]->type != t[0]->type || t[k]->ne[0] != cols || t[k]->ne[2] != ne) { fprintf(stderr, "mat_cat: %s mismatch\n", t[k]->name); exit(1); }
         erows += t[k]->ne[1];
     }
-    uint8_t *buf = malloc(ne * erows * rb), *d = buf;
+    uint8_t *buf = scratch(0, ne * erows * rb), *d = buf;
     for (int64_t e = 0; e < ne; e++)
         for (int k = 0; k < n; k++) {
             size_t n_b = t[k]->ne[1] * rb;
@@ -204,14 +226,10 @@ static QW mat_cat_g(Model *m, int group, int n, const GTensor **t) {
         }
     int type = t[0]->type;
     if (group >= 0 && group_type[group] && group_type[group] != type) {
-        uint8_t *q = requant(t[0]->name, type, group_type[group], buf, ne * erows, cols);
-        free(buf);
-        buf = q;
+        buf = requant(t[0]->name, type, group_type[group], buf, ne * erows, cols);
         type = group_type[group];
     }
-    QW w = mat_from(m, t[0]->name, type, buf, ne * erows, cols, (int)erows);
-    free(buf);
-    return w;
+    return mat_from(m, t[0]->name, type, buf, ne * erows, cols, (int)erows);
 }
 #define CATG(g, ...) mat_cat_g(m, g, sizeof((const GTensor *[]){__VA_ARGS__}) / sizeof(const GTensor *), (const GTensor *[]){__VA_ARGS__})
 #define CAT(...) CATG(-1, __VA_ARGS__)
@@ -304,6 +322,7 @@ void load(Model *m, const char *shard1, const char *shard2) {
     m->out_down = CATG(G_HCD, tensor(m, "output_hc_down.weight"));
     m->out_up = CATG(G_HCU, tensor(m, "output_hc_up.weight"));
     m->lm_head = CATG(G_LM, tensor(m, "output.weight"));
+    scratch_free();   // the last stacked matrix is uploaded (cudaMemcpy from pinned memory returns when it is done)
     const GTensor *e = tensor(m, "token_embd.weight");
     if (e->type != GGML_IQ4_NL && e->type != GGML_Q8_0) { fprintf(stderr, "token_embd: type %d, not IQ4_NL or Q8_0\n", e->type); exit(1); }
     m->embed = upload(e->data, e->nbytes);
