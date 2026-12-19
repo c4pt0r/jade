@@ -7,9 +7,12 @@ the best of the three on `~/glimmer/bench/glimmer_bench.py`).
 - Phase 1: a correct forward with a batched prefill, validated against a fp32 reference and llama.cpp (sections 1-6).
 - Phase 2: serving, the DFlash-2 drafter and verify windows that cost little more than one row (sections 7-9). The
   decode targets are beaten through the server: **273 / 181 / 414 tok/s** (section 10).
-- Phase 3: prefill (section 12).
+- Phase 3: the NVFP4 checkpoint, FP4 / fp16 tensor-core prefill, long context (sections 3, 11-15). Every target is
+  beaten through the server: decode **257 / 186 / 450 tok/s**, TTFT **343 ms / 1.48 s / 7.48 s** (section 14); 1M
+  tokens fit and a needle is found at 128K-1M (section 13).
 
-    jade --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --ids @prompt.ids -n 256      # greedy, ids in, text out
+    jade --model Muse-Glimmer-1.5-30B-NVFP4 --ids @prompt.ids -n 256               # the NVFP4 checkpoint's directory
+    jade --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --ids @prompt.ids -n 256      # or the Q4_K GGUF (phases 1-2)
     jade --model ... --ids @text.ids --ppl                                           # perplexity, llama-perplexity's way
     jade --model ... --ids @prompt.ids --dump                                        # last row's logits
     jade --model ... --draft dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --spec --ids @prompt.ids -n 400   # speculative
@@ -51,6 +54,8 @@ bit-identical to the build before the Glimmer path, plain and speculative).
 | `src/glimmer.c` | GGUF load, the forward (decode window and prefill chunk), logits, `--ppl`, the CLI |
 | `src/glimmer_kernels.cu` | embedding, fused norms + int8 quantization, QK prep + RoPE + K/V write, attention, merge + gate, softcap, NLL; the drafter's kernels |
 | `src/glimmer_gemv.cu` | `gl_gemv`: the decode windows' Q4_K GEMV (tensor cores, TMA, persistent; section 7) |
+| `src/glimmer_nv4.cu`, `glimmer_nv4.cuh` | the NVFP4 matmuls: W4A4 / W4A16 decode GEMVs and prefill GEMMs, NVFP4 conversions, NVFP4 K/V (section 11) |
+| `src/glimmer_pfattn.cu` | the prefill attention (section 12) |
 | `src/glimmer_draft.c` | the DFlash-2 drafter: load, context K/V, the draft graph (section 8) |
 | `src/glimmer_serve.c` | `--serve`: protocol v1, prefix checkpoints (section 9) |
 | `server/glimmer_chat.py` | the OpenAI server's Glimmer chat format: template, tokenizer, channels, ATEM tool calls (section 9) |
@@ -58,6 +63,8 @@ bit-identical to the build before the Glimmer path, plain and speculative).
 | `tools/glimmer_compare.py` | a run against the fp32 references (norms, residuals, logits, top-1, KL), optionally next to another engine |
 | `tools/glimmer_llama_logits.cpp` | llama.cpp's logits for the same token ids, for that comparison |
 | `tools/glimmer_q4k_reference.py` | the fp32 forward with the GGUF's own Q4_K weights dequantized (section 6) |
+| `tools/glimmer_stream_ref.py`, `glimmer_quant_kl.py` | a streaming fp32 forward (one layer on a 24 GB GPU at a time) of the BF16, NVFP4 or Q4_K checkpoint, prompts and perplexity chunks; KL between formats (section 3) |
+| `tools/glimmer_nv4_test.cu` | the NVFP4 kernels against a double reference; `GLIMMER_NV4_BENCH=T`: the prefill GEMMs' speed |
 
 Shared with the Qwen4 path, unchanged: the GGUF reader and `mat_from` (weights stay in their GGUF formats on the
 device), the int8 activation format `QX` (a scale per 32 columns and the sums per 16 that Q4_K's mins need), the
@@ -111,31 +118,45 @@ combines them, applies the sigmoid gate and quantizes for `o_proj`. Tiles and sp
 its position only, never on the window it is computed in (section 5). A scalar fp32 kernel (`GLIMMER_ATT_REF=1`) is
 kept for A/B checks.
 
-## 3. Weight format: the official Q4_K GGUF now, NVFP4 later
+## 3. Weight format: NVFP4 (phase 3), the Q4_K GGUF still loads
 
-Three checkpoints exist: BF16 (60 GB, does not fit), the official GGUF `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (15.7 GB)
-and ModelOpt NVFP4 (17 GB: FFN W4A4, attention projections, embedding and lm_head W4A16, all QAD-trained).
+Three checkpoints exist: BF16 (60 GB, does not fit), the official GGUF `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (15.7 GB,
+QAT INT4 stored as Q4_K) and ModelOpt NVFP4 (17 GB with the vision tower: FFN W4A4, attention projections, embedding
+and lm_head W4A16, all QAD-trained). Both 4-bit formats are 4.5 bits a weight, so decode reads the same bytes either
+way; they differ in quality and in which tensor cores a prefill can use. Phases 1-2 served the Q4_K GGUF (one format,
+kernels jade already had, llama.cpp on the same file as a second opinion: section 6); **phase 3 serves NVFP4**:
 
-**Phase 1 serves the Q4_K GGUF**, because:
+- **Prefill needs it.** At ~50 GFLOP a token, the TTFT targets need >= ~11K tok/s with overhead. Q4_K's int8 path
+  cannot: even at 500 TOPS (jade's Q4_K GEMMs reach ~280) 4K tokens take 410 ms of matmuls alone. NVFP4's FFN (82% of
+  the FLOPs) runs on the block-scaled FP4 mma (1970 TOPS peak, twice int8) with the activations quantized as the
+  checkpoint was trained.
+- **Quality is the same or slightly better.** fp32 references of all three checkpoints (`tools/glimmer_stream_ref.py`
+  on the 3090, one layer at a time; the NVFP4 one quantizes the FFN inputs as served: gate/up per row, down with the
+  checkpoint's static input scale) on the perplexity texts of section 6, and KL against BF16 over all 20,201 scored
+  positions (`glimmer_quant_kl.py`):
 
-- It is the model as trained: Meta's description is "INT4 quantization-aware-trained weights stored losslessly as
-  Q4_K", so it carries no conversion loss, and everything in it is Q4_K (the 364 layer matrices, the embedding and
-  lm_head), one format.
-- jade already has every kernel it needs for Q4_K: int8-activation GEMVs for decode windows and int8 tensor-core GEMMs
-  for prefill, tuned on the 5090. Phase 1 only had to write the model-specific glue.
-- llama.cpp runs the same file, so jade can be compared with another engine on identical weights: that separates
-  implementation error (jade vs llama.cpp) from quantization error (both vs the BF16 reference). Section 6 uses that.
-- For decode both formats cost the same: Q4_K is 4.5 bits a weight, NVFP4 4.5 bits (e2m1 + an e4m3 scale per 16), and a
-  dense 30B step is bound by those bytes.
+  | | code | en | zh | corpus 4K | KL(BF16 \|\| x) | top-1 = BF16's |
+  |---|---|---|---|---|---|---|
+  | BF16 (reference) | 1.7867 | 11.187 | 5.8971 | 1.8186 | - | - |
+  | NVFP4 reference | 1.8343 | 11.512 | 6.3390 | 1.8602 | 0.0313 | 95.56% |
+  | **jade, NVFP4** | 1.8329 | 11.429 | 6.3857 | 1.8572 | | |
+  | Q4_K reference | 1.8362 | 11.991 | 6.2228 | 1.8479 | 0.0326 | 95.10% |
+  | jade, Q4_K | 1.8362 | 11.998 | 6.2083 | 1.8488 | | |
 
-**NVFP4 is the plan for a later phase**, mainly for prefill: sm_120 runs block-scaled FP4 `mma` (`kind::mxf4nvf4`) at
-twice the int8 rate, and the FFN (75% of the FLOPs) is W4A4 in that checkpoint, so its GEMMs could run on FP4 tensor
-cores with activations quantized to NVFP4 in the producers' epilogues, as the int8 copies are now. The prefill targets
-(TTFT 64K 8.35 s, set by Muse's own NVFP4 engine) are about 2x the int8 GEMM throughput away (section 7). Quality is
-the other reason to look: the NVFP4 weights were trained with distillation (QAD) and may track BF16 better than Q4_K
-(QAT); that is measurable with the same tools (KL against the BF16 reference on the reference prompts) before
-switching. The work: an NVFP4 safetensors loader (two-level scales), FP4 GEMM and GEMV kernels, W4A16 GEMVs for the
-attention projections, the activation-scale handling (static, calibrated), and the same validation.
+  NVFP4 is 4% closer to BF16 in KL and agrees on 0.46 points more top-1 tokens; perplexity is mixed (en +2.2% against
+  Q4_K's +7.3%, zh +8.3% against +5.3%; mean over the four texts +3.8% against +4.3%). Meta reports 1.3% / 2.0% mean
+  accuracy loss. The per-token dynamic scale of the trained recipe for the down projection's input instead of the
+  static one is marginally better (corpus 1.8546 vs 1.8602, code 1.8393 vs 1.8343) but would need a second pass over
+  the hidden rows at prefill; the static one is what vLLM serves.
+- **Validation is statistical.** FP4 activations make an NVFP4 forward chaotic: any rounding difference upstream (fp16
+  against bf16 attention inputs, another kernel's summation order) flips some FP4 roundings, each a whole FP4 step. So
+  jade and the NVFP4 reference differ per prompt as two quantization draws do (KL 0.01-0.17 on the reference prompts,
+  as large as between jade's own prefill and window paths), while perplexity matches within its noise (corpus
+  1.8572 / 1.8602, the others within 0.6%). The kernels themselves are checked exactly (`tools/glimmer_nv4_test.cu`).
+  The same chaos makes greedy continuations depend on a build's exact arithmetic, which moves the decode bench's
+  per-prompt numbers between builds by more than the engine's speed does (section 14).
+
+The Q4_K GGUF still loads (`--model FILE.gguf`): the phase-2 path, unchanged but for the shared kernels' changes.
 
 ## 4. K/V cache
 
@@ -147,8 +168,9 @@ fp16 K and V, `[slot][2 K/V heads][128]` per layer (1 KB a position a layer), po
 | 39 local | 2048 + prefill chunk (6144 with the default chunk) | 0.25 GB |
 
 - **Global layers** need every position: a plain array. 13 KB a token across the 13 layers, so 256K takes 3.4 GB and
-  1M 13.6 GB; past ~512K the cache would move to jade's int8 (or Hadamard-rotated 4-bit) formats, which the Qwen4
-  path already has.
+  1M 13.6 GB. With the NVFP4 checkpoint they can be NVFP4 instead (`GLIMMER_KV4`, by default past a 256K context):
+  the checkpoint's QAT recipe trains exactly that ("unit global" KV: an e4m3 scale per 16 dimensions, K after the
+  QK-norm, V as projected), 3.6 KB a token, 3.7 GB at 1M (section 13).
 - **Local layers** need only the last 2048 positions, so a ring. A decode window of T rows needs 2048 + T - 1 slots
   (row t still reads positions written over by rows after it otherwise); a prefill chunk writes all its rows before its
   attention reads them, so it needs 2048 + chunk - 1. The ring is 2048 + chunk: 39 rings of 6144 cost 240 MB, so
@@ -159,9 +181,9 @@ fp16 K and V, `[slot][2 K/V heads][128]` per layer (1 KB a position a layer), po
   the global caches hold every position, and a local ring holds the right rows below p as long as no later prompt
   overwrote them (the condition jade's checkpoints already check, `kv[0, n)` equals the tokens).
 
-Memory at the default context: weights 15.7 GB (14.6 GiB; the embedding table stays on the device as Q4_K rows, 0.76
-GB), K/V 2.0 GB, buffers ~1 GB (mostly the 4096-row prefill chunk): 18.5 GiB in all (measured 17.0 GiB at a 16K
-context). That leaves room for a 256K context or the drafter, not both at fp16 K/V.
+Memory at the default context (Q4_K, phase 2): weights 15.7 GB (14.6 GiB; the embedding table stays on the device as
+Q4_K rows, 0.76 GB), K/V 2.0 GB, buffers ~1 GB (mostly the 4096-row prefill chunk): 18.5 GiB in all. NVFP4 serving
+(phase 3: 8192-row chunks, the drafter, the server's checkpoint slots): 20.1 GiB at 128K, 23.5 GiB at 1M (NVFP4 K/V).
 
 ## 5. Determinism
 
@@ -381,25 +403,136 @@ Quality checks:
   per customer in SQL): correct answers; a tool call (`get_weather`) and a commentary message parse as such; a second
   conversation turn reuses prompt + reply (359 of 378 tokens).
 
-## 11. Known gaps
+## 11. The NVFP4 path (phase 3)
 
-- **Prefill is phase 1's**: one lane, no overlap between chunks, attention in one split per 8 rows, ~280 TOPS on the
-  int8 GEMMs. TTFT is 2.3x the targets.
-- **K/V is fp16 only**: 13 KB a token, so ~1M context would not fit next to the weights; the int8 / 4-bit formats of
-  the Qwen4 path are not wired in. Decode at long context is measured to 16K (10.25 ms a one-row window).
-- **No image or video input** (the mmproj GGUF is not loaded); the server refuses image parts.
-- **The window's remaining overhead** (section 7): attention, the 16-row GEMV's redundant activation loads, per-launch
-  costs. The draft (1.85 ms) is 0.5 ms above its weights' floor, mostly small GEMVs.
-- **sm_120 only**, like the rest of jade.
+**Loading** (`--model DIR`, `gl_load_nv`): the safetensors shards of the ModelOpt checkpoint. A matrix row on the
+device is `[e2m1 codes, cols / 2 bytes | e4m3 block scales, cols / 16 bytes]`, plus the fp32 tensor scale
+(`weight_scale_2`, shared by the stacked [q; k; v; gate] and [gate; up] as the checkpoint states and the loader checks).
+q / k rows are permuted to the interleaved RoPE layout as llama.cpp's converter does, so every kernel after the matmuls
+is the Q4_K path's; the four layer norms become 1 + w; QK-norm weights are synthesized. The W4A16 matrices (attention
+projections, lm_head) have their codes permuted inside each 64-value chunk into the fp16 mma fragment order
+(`gn_perm`), so a lane's two 32-bit words hold exactly the bytes its fragments need. The vocabulary for printing comes
+from `tokenizer.json`.
 
-## 12. Phase 3: prefill, NVFP4, long context, vision
+**Activations, per the checkpoint's recipe.** The FFN's input is NVFP4 with a dynamic per-row global scale (2688 /
+row amax), written by the norm after o_proj; the down projection's input is NVFP4 with the layer's static global
+scale (`input_scale`), quantized in the gate/up GEMM's epilogue at prefill and by `gl_swiglu_f4` at decode (the same
+values). The attention projections and lm_head take fp16 rows: with a power-of-two row scale at prefill (|h| <= 1/4, so
+the GEMM's fp16 partial sums cannot overflow), unscaled at decode (fp32 accumulation). Products:
 
-- **Prefill to beat TTFT 380 ms / 1.63 s / 8.35 s** (2.3x): two lanes in a wavefront as Qwen4's prefill, tensor-core
-  attention with larger tiles and double buffering, and the FFN (75% of the FLOPs) on FP4 tensor cores
-  (`kind::mxf4nvf4`, twice the int8 rate) from the NVFP4 checkpoint (FFN W4A4 as QAD-trained; activations quantized to
-  NVFP4 in the producers' epilogues). Muse's own NVFP4 engine sets the targets this way.
-- **NVFP4 weights**: a safetensors loader with the two-level scales, FP4 GEMMs, W4A16 GEMVs for the attention projections
-  (or keep Q4_K for decode: both are 4.5 bits a weight), and the NVFP4 drafter; compare KL to BF16 against Q4_K's.
-- **Long context**: int8 / 4-bit K/V for the global layers past ~256K, decode at 64K+ (attention splits per bucket),
-  the drafter's window at long context.
-- **Vision**: the mmproj GGUF (ViT-G/14, 50 layers), image rows into the prompt as Qwen4's `img=` path does.
+| | W4A4 (gate/up, down) | W4A16 (q/k/v/gate, o, lm_head) |
+|---|---|---|
+| instruction | `mma.sync.m16n8k64 kind::mxf4nvf4 scale_vec::4X` (both operands' e4m3 scales applied by the tensor core) | `mma.sync.m16n8k16` f16: weights dequantized in registers (`cvt e2m1x2 -> f16x2` x the scale: exact) |
+| decode GEMV | gl_gemv's design (tokens in M, 8 weight rows a tile, persistent, bulk copies, activations in registers): 1 slice of 6656 (gate/up), 3 (down) | the same; 2 K slices (fp16 fragments of a whole K would not fit the registers), added by the consumer |
+| prefill GEMM | 256 rows x 128 tokens, 128-value stages through a 2-slot ring (TMA, 64B swizzle; scales by cp.async), 8 warps of 64 x 64 | 256 x 128, 64-value stages; each stage's 4 mmas accumulate in fp16 (twice the fp32-accumulating rate) and are added to fp32 |
+| prefill speed (4096 tokens) | gate/up 1240, down 1340 TOPS | 347-354 TFLOPS |
+
+The W4A4 GEMM is bound by its loads (without its mmas it ran as long): two ring slots instead of three loaded it faster
+(990 -> 1240-1340 TOPS). A 2-CTA cluster sharing the weight tile by TMA multicast (half the weights' L2 traffic)
+deadlocks on this GPU (the same cluster without multicast runs; ptxas warns that multicast on sm_120a is not meant to
+be fast), so it is not used. Decode windows (graph, T = 1 / 8 / 16, with the drafter's context): **9.61 / 10.43 /
+11.23 ms** against Q4_K's 10.07 / 11.18 / 12.75: the W4A4 GEMV's cost hardly grows with the width, and deeper rings
+(5 tiles for W4A16, 3 / 2 for W4A4) issue more before the grid-dependency wait.
+
+**The drafter** stays the dflash GGUF (Q4_K, QAT INT4): its target-side reads (the token rows, lm_head on its 15
+candidates) are the NVFP4 target's. Acceptance on the bench's prompts is the same as on the Q4_K target (CLI, 400
+tokens: think 3.64 / chat 2.44 / edit 5.66 tokens a pass against 3.60 / 2.39 / 5.79), above vLLM's with its own NVFP4
+drafter (3.4 / 2.3 / 4.4). Speculative greedy output equals plain greedy output bit for bit, as in phase 2.
+
+## 12. Prefill (phase 3)
+
+One lane, chunks of 8192 rows (`GLIMMER_PF_CHUNK`; a 4K prompt is one chunk), every layer as in section 2 with the
+GEMMs of section 11 and the prefill attention `gl_pf_attention` (`glimmer_pfattn.cu`):
+
+- an item is 12 tokens x one K/V head (a warp = one token's 16 query heads = one m16 tile, q fragments in registers);
+  items come from an atomic counter, the latest tokens (the most keys) first, to one persistent block an SM;
+- K and V in 64-key tiles at absolute positions, staged one ahead; Q K^T in fp16 partial sums of 32 dimensions added to
+  fp32 scores, P V of a tile's 64 keys in fp16 (P x 2^-6, so a partial stays within max |v|) folded into the fp32
+  output with the online-softmax rescale; masks only on tiles that cross a row's range;
+- output within 1.6e-3 of a double softmax on random inputs (the decode kernel: 1e-4; bf16 rounding is 4e-3).
+
+Two lanes (Qwen4's wavefront) were not needed: the dense GEMMs fill the GPU, and the kernels between them are ~10%
+of a chunk. Prefill time by kernel group (CLI, events, 4K / 16K / 64K tokens, ms):
+
+| | qkvg | o_proj | gate/up | down | attention local / global | norms, QK prep, merge | total |
+|---|---|---|---|---|---|---|---|
+| 4K | 79 | 36 | 102 | 49 | 18 / 8 | 34 | 325 |
+| 16K | 311 | 147 | 406 | 210 | 91 / 119 | 140 | 1426 |
+| 64K | 1266 | 595 | 1640 | 854 | 397 / 1966 | 562 | 7281 |
+
+How it got there (TTFT through the server, 4K / 16K / 64K): phase 2 887 ms / 3.72 s / 17.4 s; NVFP4 GEMMs (fp32
+accumulation in W4A16) 383 ms / 1.68 s / 9.05 s; fp16-accumulated W4A16, the prefill attention, 2-slot rings and
+8192-row chunks **343 ms / 1.48 s / 7.48 s**. Perplexity was rechecked after each step (corpus 1.8519-1.8597).
+
+## 13. Long context (phase 3)
+
+- **NVFP4 K/V for the global layers** (`GLIMMER_KV4`, default past 256K): QK prep quantizes K and V per 16 dimensions
+  with a unit global scale (the checkpoint's trained recipe); both attention kernels load a tile's codes into registers
+  one tile ahead and dequantize them into the fp16 shared-memory tile after the current tile's math, so it decodes as
+  fast as fp16 K/V. Perplexity: 4K chunks 1.8572 -> 1.8609, one 128K chunk (65K tokens scored) 1.6616 -> 1.6649.
+  1M tokens take 23.5 GiB beside the weights, the drafter and the server's checkpoint slots.
+- **Decode splits.** Past 16K keys the global layers' splits grow (32 tiles to 128K, 128 beyond; `gl_gsplit_*`, still at
+  absolute positions, so windows stay width-invariant), and a merge of many splits takes them in 8 warps by absolute
+  group (`gl_merge2_k`): at 128K the merge went from 2.6 to 0.32 ms a one-row window.
+
+Decode window cost (ms, graph, with the drafter's context; K/V fp16 up to 128K, NVFP4 at 256K):
+
+| context | T = 1 | T = 8 | T = 16 |
+|---|---|---|---|
+| 2K | 9.61 | 10.43 | 11.23 |
+| 16K | 9.75 | 10.75 | 11.88 |
+| 64K | 10.35 | 11.73 | 13.41 |
+| 128K | 10.95 | 12.51 | 14.91 |
+| 256K | 13.69 | 16.70 | 19.76 |
+
+(256K was measured before the last GEMV ring change, which took ~0.4 ms off the others.) Prefill: 128K 18.6 s,
+256K 56 s, 512K 193 s, 1M 690 s (the global layers' attention is quadratic). Speculative output equals plain greedy
+at 64K with either K/V format.
+
+**Needle** (`~/glimmer/p3/needle.py`: a passphrase in a C comment inside the bench corpus, the question after it, through
+the server, reasoning low): 128K and 256K at depths 0.1 / 0.5 / 0.9, 512K and 1M (the corpus repeated) at 0.5: **8 / 8
+found**, with NVFP4 K/V.
+
+## 14. Results (phase 3)
+
+glimmer_bench.py, unchanged, through the server (`jade-glimmer-p3`, NVFP4 checkpoint, the dflash GGUF drafter, default
+settings; the other engines from `~/glimmer/results/summary.md`):
+
+| | think | chat | edit | TTFT 4K | 16K | 64K |
+|---|---|---|---|---|---|---|
+| **jade, phase 3** | **257** | **186** | **450** | **343 ms** | **1.48 s** | **7.48 s** |
+| target (best engine) | 234 (vLLM) | 165 (vLLM) | 354 (vLLM) | 380 ms (muse) | 1.63 s (muse) | 8.35 s (muse) |
+| jade, phase 2 (Q4_K) | 273 | 181 | 414 | 887 ms | 3.72 s | 17.37 s |
+| muse-inference NVFP4, DFlash 15 | 213 | 153 | 345 | 380 ms | 1.63 s | 8.35 s |
+| vLLM NVFP4, DFlash 15 | 229 | 165 | 354 | 413 ms | 1.80 s | 9.01 s |
+| llama.cpp, DFlash 15 | 200 | 137 | 297 | 955 ms | 3.80 s | 16.68 s |
+
+Decode +10% / +13% / +27% over the targets, TTFT 10% / 9% / 10% below them. Against phase 2, decode moved by the text
+the model generates more than by the engine (windows are cheaper, section 11): the chaotic FP4 activations (section 3)
+give different greedy continuations, and with them different draft acceptance (think's first prompt: 4.35 tokens a
+pass with one build, 3.33 with the next, the same prompts and the same speed a window). An earlier build measured
+274 / 183 / 394.
+
+Quality checks:
+- speculative greedy output equals plain greedy (CLI, chat prompts at short context and a 64K prompt; fp16 and NVFP4
+  K/V); the CLI is deterministic run to run;
+- perplexity and KL against BF16 (section 3); generations coherent (the chat prompts of section 6: GIL, haiku with
+  syllable counting, linked-list reversal, the Great Wall in Chinese);
+- the bench's code questions answered correctly (`merge_intervals` with asserts, the `malloc(strlen(s))` off-by-one with
+  the fix, the 2nd-largest order per customer in SQL);
+- Qwen4 unchanged: logits and ids bit-identical to the production binary, plain and speculative.
+
+## 15. Known gaps
+
+- **No image or video input** (the mmproj GGUF / the checkpoint's vision tower are not loaded); the server refuses image
+  parts.
+- **Prefill**: the W4A4 GEMM is bound by L2 traffic (1240-1340 TOPS of 1970); TMA multicast across a cluster, the usual
+  fix, deadlocks here. The W4A16 GEMM runs at ~70% of the fp16-accumulating peak (dequantization and the fp32 folds).
+  The norms (~7%) could be fused into the GEMMs' consumers. The global layers' attention dominates past 64K (the
+  prefill attention reaches ~240 TFLOPS of a 335 TFLOPS mixed peak).
+- **Decode**: the window's small kernels (~1.5 ms of ~9.6), the W4A16 GEMVs' two K slices (~1.1-1.3 TB/s against 1.6 for
+  W4A4). The NVFP4 drafter (`Muse-Glimmer-1.5-30B-NVFP4-assistant`, W4A16) is not wired in: the INT4 one accepts as
+  much on this target.
+- **Validation**: FP4 activations rule out per-prompt logit agreement with a reference (section 3); checks are
+  statistical (perplexity, KL over 20K positions) plus exact kernel tests.
+- **sm_120 only**, like the rest of jade (`sm_120a` for the Glimmer kernels).
