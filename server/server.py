@@ -28,7 +28,11 @@ from config import env
 from engine import End, Engine, EngineError, EngineUnavailable, from_env
 
 METRICS = metrics.Metrics()
-MODEL_ID = env("MODEL_ID", "Qwen4-35B-A3B")
+# JADE_FAMILY: the engine's model, qwen4 (default) or glimmer (Muse Glimmer 1.5: `jade --model FILE.gguf --serve`)
+FAMILY = env("FAMILY", "qwen4")
+if FAMILY not in ("qwen4", "glimmer"):
+    raise SystemExit(f"JADE_FAMILY={FAMILY!r}: qwen4 or glimmer")
+MODEL_ID = env("MODEL_ID", "Muse-Glimmer-1.5-30B" if FAMILY == "glimmer" else "Qwen4-35B-A3B")
 MAX_BODY = 64 << 20
 KEEPALIVE_S = 10.0                  # an SSE comment after this long without a write, so idle clients do not time out
 
@@ -238,8 +242,15 @@ def collect(chunk_iter) -> dict:
 class Service:
     def __init__(self, engine: Engine, vision: bool = False):
         self.engine = engine
-        self.tok = chat.Tokenizer()
-        self.prompts = chat.ChatPrompts(self.tok)
+        if FAMILY == "glimmer":
+            import glimmer_chat
+            if vision:
+                raise SystemExit("image input is not supported for Muse Glimmer yet (JADE_VISION=0)")
+            self.tok = chat.Tokenizer(glimmer_chat.REF / "tokenizer.json")
+            self.prompts = glimmer_chat.GlimmerPrompts(self.tok)
+        else:
+            self.tok = chat.Tokenizer()
+            self.prompts = chat.ChatPrompts(self.tok)
         self.marks = self.prompts.marks()
         self.started = time.time()
         self.vision = None                  # image input (JADE_VISION=1): the vision tower, on its own GPU
