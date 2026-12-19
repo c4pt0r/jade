@@ -254,7 +254,7 @@ class Service:
         self.vision = None                  # image input (JADE_VISION=1): the vision tower, on its own GPU
         if vision and FAMILY == "glimmer":   # the checkpoint's perception encoder (glimmer_vision.py)
             import glimmer_vision
-            self.vision = glimmer_vision.GlimmerVision(env("GLIMMER_VISION_WEIGHTS", os.path.expanduser("~/glimmer/models/Muse-Glimmer-1.5-30B")))
+            self.vision = glimmer_vision.GlimmerVision(env("GLIMMER_VISION_WEIGHTS", os.path.join(env("DATA", os.path.expanduser("~/jade-data")), "glimmer", "vision")))
             log(f"image input on: Muse Glimmer vision encoder on {self.vision.device}")
         elif vision:
             import vision as vision_mod     # torch is imported only with image input on

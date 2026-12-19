@@ -3,7 +3,8 @@
 The checkpoint's perception encoder (a 50-layer ViT-G/14, width 1536, windowed and full attention, 2-D RoPE) with its
 adapter (two GELU linears), projection to the text width (6656) and weightless RMSNorm turns an image into one row
 per 2 x 2 merged patch (28 x 28 pixels, at most 4096 rows). The modules are transformers' own (`MuseGlimmerVisionModel`,
-`MuseGlimmerVisionAdapter`), loaded with the BF16 checkpoint's weights onto `JADE_VISION_DEVICE` (the second GPU when the
+`MuseGlimmerVisionAdapter`), loaded with the BF16 checkpoint's weights (`$JADE_DATA/glimmer/vision`, written by
+`tools/fetch_vision.py --model glimmer`, or the whole checkpoint's directory) onto `JADE_VISION_DEVICE` (the second GPU when the
 server sees two). transformers >= 5.27 must be importable: from the server's Python or from `JADE_GLIMMER_TRANSFORMERS`
 (a directory holding transformers, regex and huggingface_hub with their dist-info, put first on sys.path).
 
@@ -109,10 +110,13 @@ class GlimmerVision:
         tower.rotary_emb.inv_freq = inv.clone()
         tower.rotary_emb.original_inv_freq = inv.clone()
         mods = {"model.vision_tower.": tower, "model.vision_adapter.": adapter, "model.vision_projection.": proj}
-        index = __import__("json").load(open(Path(weights) / "model.safetensors.index.json"))["weight_map"]
+        # a checkpoint directory (its index names the shards), or jade's vision directory (config.json and one
+        # model.safetensors holding only these tensors: tools/fetch_vision.py --model glimmer)
+        ix = Path(weights) / "model.safetensors.index.json"
+        index = __import__("json").load(open(ix))["weight_map"] if ix.exists() else None
         for prefix, mod in mods.items():
             state = {}
-            files = sorted({f for k, f in index.items() if k.startswith(prefix)})
+            files = sorted({f for k, f in index.items() if k.startswith(prefix)}) if index else ["model.safetensors"]
             for fn in files:
                 with safe_open(str(Path(weights) / fn), "pt") as f:
                     for k in f.keys():

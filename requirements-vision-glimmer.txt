@@ -1,0 +1,4 @@
+# Optional image input for Muse Glimmer 1.5 (./setup.sh --model glimmer --vision): its vision encoder runs in PyTorch
+# with transformers' own modules (MuseGlimmerVisionModel, added in transformers 5.27).
+-r requirements-vision.txt
+transformers>=5.27
