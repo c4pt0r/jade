@@ -1,3 +1,4 @@
 # The OpenAI-compatible server (server/): text only. ./setup.sh installs these into .venv.
 jinja2>=3.1
-tokenizers>=0.21
+# tokenizers 1.0 replaced the Tokenizer API server/chat.py uses (get_vocab, encode, encode_batch, token_to_id)
+tokenizers>=0.21,<1
