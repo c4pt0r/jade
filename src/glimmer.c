@@ -145,13 +145,19 @@ static void gl_load(GModel *m, const char *path) {
 // ---------------------------------------------------------------------------------------------------------------
 static int att_ref = -1;
 // y = W . xq for T rows: the prefill GEMM (pf) or the decode GEMV (static plan: weights prefetched before the PDL wait)
-static void gl_mm(GModel *m, QW W, int T, QX xq, float *y, int64_t ldy, int pf) {
+// GLIMMER_GQ=0: decode windows on jade's generic k_gemv instead of gl_gemv (A/B)
+static int use_gq = -1;
+// returns the number of partial outputs (K slices of gl_gemv, ys = MAXT * ldy floats apart; 1 otherwise)
+static int gl_mm(GModel *m, QW W, int T, QX xq, float *y, int64_t ldy, int pf) {
     if (pf) {
         if (!k_pf_gemm(W, T, NULL, NULL, 0, NULL, NULL, xq, y, ldy, m->st)) { fprintf(stderr, "prefill gemm: type %d\n", W.type); exit(1); }
-        return;
+        return 1;
     }
+    if (use_gq < 0) use_gq = env_int("GLIMMER_GQ", 1);
+    if (use_gq && W.type == QT_Q4_K) return gl_gemv(W, xq, T, y, ldy, (int64_t)MAXT * ldy, m->st);
     GemvOpt ep = {1};
     k_gemv(W, m->plan[T], 1, T, XM_NONE, NULL, 0, xq, y, ldy, 0, ep, m->st);
+    return 1;
 }
 // QX of rows r0.. of x (cols wide)
 static QX qx_rows(QX x, int64_t r0, int cols) {
@@ -189,6 +195,7 @@ static void gl_forward(GModel *m, int T, int pf) {
     GP("embed+norm", gl_norm_quant(m->h, m->L[0].attn_norm, GL_EPS, m->xq, NULL, T, st));
     for (int l = 0; l < GL_NL; l++) {
         GLayer *L = &m->L[l];
+        int ny = 1;
         GP("qkvg", gl_mm(m, L->wqkvg, T, m->xq, m->qkvg, GL_QKVG, pf));
         GP("qk_prep", gl_qk_prep(m->qkvg, L->q_norm, L->k_norm, m->pos, L->local, L->K, L->V, L->ring, m->qh, T, st));
         // decode: split the keys (a local layer has at most GL_WIN + T - 1 of them); prefill: the chunk's rows fill the GPU
@@ -196,24 +203,24 @@ static void gl_forward(GModel *m, int T, int pf) {
         if (att_ref) GP("attention", gl_attention_ref(m->qh, L->K, L->V, L->ring, m->pos, L->local, m->part, m->qkvg, m->xq, NULL, T, st));
         else GP(L->local ? "attn_local" : "attn_global", gl_attention(m->qh, L->K, L->V, L->ring, m->pos, L->local, ns, m->part, m->qkvg, m->xq, NULL, T, st));
         GP("o_proj", gl_mm(m, L->wo, T, m->xq, m->y, GL_HID, pf));
-        GP("norms", gl_add_norm_quant(m->h, m->y, L->post_attn_norm, L->ffn_norm, m->xq, NULL, T, st));
+        GP("norms", gl_add_norm_quant(m->h, m->y, 1, 0, L->post_attn_norm, L->ffn_norm, m->xq, NULL, T, st));
         if (pf) {   // gate/up with silu(gate) * up quantized in the epilogue, then down
             if (!k_pf_gemm_swiglu(L->wgu, T, NULL, NULL, 0, NULL, m->xq, m->hq, 0, st)) { fprintf(stderr, "prefill swiglu gemm\n"); exit(1); }
             gl_mm(m, L->wdown, T, m->hq, m->y, GL_HID, 1);
         } else {
             GP("gate_up", gl_mm(m, L->wgu, T, m->xq, m->gu, 2 * GL_FF, 0));
             GP("swiglu_q", k_quant_x(m->gu, 2 * GL_FF, XM_SWIGLU, T, GL_FF, m->xq, st));
-            GP("down", gl_mm(m, L->wdown, T, m->xq, m->y, GL_HID, 0));
+            GP("down", ny = gl_mm(m, L->wdown, T, m->xq, m->y, GL_HID, 0));
         }
-        GP("norms", gl_add_norm_quant(m->h, m->y, L->post_ffn_norm, l + 1 < GL_NL ? m->L[l + 1].attn_norm : m->out_norm, m->xq, NULL, T, st));
+        GP("norms", gl_add_norm_quant(m->h, m->y, ny, (int64_t)MAXT * GL_HID, L->post_ffn_norm, l + 1 < GL_NL ? m->L[l + 1].attn_norm : m->out_norm,
+                                      m->xq, NULL, T, st));
         after_layer(m, l + 1, T);
     }
 }
 // logits (softcapped) of rows r0 .. r0 + n - 1 of the final-norm rows in xq into m->logits rows 0.., greedy ids into out_tok
 static void gl_head(GModel *m, int r0, int n) {
     QX x = qx_rows(m->xq, r0, GL_HID);
-    GemvOpt ep = {1};
-    GP("lm_head", k_gemv(m->lm_head, m->plan[n], 1, n, XM_NONE, NULL, 0, x, m->logits, GL_VOCAB, 0, ep, m->st));
+    GP("lm_head", gl_mm(m, m->lm_head, n, x, m->logits, GL_VOCAB, 0));
     GP("softcap+argmax", gl_softcap(m->logits, (int64_t)n * GL_VOCAB, m->st); k_argmax(m->logits, GL_VOCAB, m->out_tok, n, m->st));
 }
 
@@ -315,6 +322,64 @@ static int gl_ppl(GModel *m, const int *ids, int np) {
     fprintf(stderr, "\n");
     printf("ppl %.4f  nll %.5f  tokens %d  top1 %.4f  chunks %d x %d  (%.2f s)\n", exp(sum / count), sum / count, count,
            (double)agree / count, nchunk, nctx, now() - t0);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// GLIMMER_TBENCH=N: the verify-window cost curve. After the prompt's prefill, a window of T rows (T = 1..16, or the
+// list in GLIMMER_TBENCH_T) is captured as the serve loop runs it (forward + head + argmax of every row) and launched N
+// times at the same position; prints the median ms per launch. The window's rows re-read the prompt's last tokens, so
+// the attention sees the prompt's context length.
+// ---------------------------------------------------------------------------------------------------------------
+static int gl_tbench(GModel *m, int iters) {
+    int Ts[MAXT], nT = 0;
+    const char *tl = getenv("GLIMMER_TBENCH_T");
+    if (tl) for (const char *p = tl; *p && nT < MAXT;) { Ts[nT++] = atoi(p); while (*p && *p != ',') p++; if (*p) p++; }
+    else for (int T = 1; T <= MAXT; T++) Ts[nT++] = T;
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0);
+    cudaEventCreate(&e1);
+    float *ms = malloc(iters * sizeof(float));
+    const int p0 = m->host_pos - MAXT > 0 ? m->host_pos - MAXT : 0;
+    printf("T  ms/window (median of %d), context %d\n", iters, m->host_pos);
+    for (int k = 0; k < nT; k++) {
+        const int T = Ts[k];
+        if (T < 1 || T > MAXT) continue;
+        gl_set_int(m->pos, p0, m->st);
+        cudaGraph_t g;
+        cudaGraphExec_t ge;
+        CK(cudaStreamBeginCapture(m->st, cudaStreamCaptureModeThreadLocal));
+        gl_forward(m, T, 0);
+        gl_head(m, 0, T);
+        CK(cudaStreamEndCapture(m->st, &g));
+        CK(cudaGraphInstantiate(&ge, g, 0));
+        cudaGraphDestroy(g);
+        for (int i = 0; i < 3; i++) CK(cudaGraphLaunch(ge, m->st));
+        for (int i = 0; i < iters; i++) {
+            cudaEventRecord(e0, m->st);
+            CK(cudaGraphLaunch(ge, m->st));
+            cudaEventRecord(e1, m->st);
+            cudaEventSynchronize(e1);
+            cudaEventElapsedTime(&ms[i], e0, e1);
+        }
+        for (int i = 1; i < iters; i++)   // insertion sort for the median
+            for (int j = i; j > 0 && ms[j] < ms[j - 1]; j--) { float t = ms[j]; ms[j] = ms[j - 1]; ms[j - 1] = t; }
+        printf("%2d %7.3f\n", T, ms[iters / 2]);
+        fflush(stdout);
+        cudaGraphExecDestroy(ge);
+        if (env_int("GLIMMER_TPROF", 0)) {   // per-group GPU time of this width (events, uncaptured)
+            memset(gp_name, 0, sizeof gp_name);
+            memset(gp_ms, 0, sizeof gp_ms);
+            gprof = 1;
+            for (int i = 0; i < 5; i++) { gl_set_int(m->pos, p0, m->st); gl_forward(m, T, 0); gl_head(m, 0, T); }
+            gprof = 0;
+            double tot = 0;
+            for (int j = 0; j < 16 && gp_name[j]; j++) tot += gp_ms[j] / 5;
+            for (int j = 0; j < 16 && gp_name[j]; j++) printf("     %-15s %8.1f us\n", gp_name[j], 1000 * gp_ms[j] / 5);
+            printf("     total %.3f ms\n", tot);
+        }
+    }
+    free(ms);
     return 0;
 }
 
@@ -435,6 +500,7 @@ int glimmer_main(int argc, char **argv) {
         hdump = NULL;
     }
     m->rnorm = NULL;
+    if (env_int("GLIMMER_TBENCH", 0)) return gl_tbench(m, env_int("GLIMMER_TBENCH", 0));
 
     // greedy decode: one CUDA graph for the T = 1 window (embed .. argmax, then the position advances on the device)
     FILE *ids_out = getenv("GLIMMER_IDS_OUT") ? fopen(getenv("GLIMMER_IDS_OUT"), "w") : NULL;

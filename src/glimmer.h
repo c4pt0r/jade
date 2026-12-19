@@ -50,7 +50,10 @@ extern "C" {
 void gl_set_rope(double theta);
 void gl_embed(const uint8_t *table, const int *tokens, const int *pos, float *h, int T, cudaStream_t st);
 void gl_norm_quant(const float *h, const float *w, float eps, QX xq, float *xout, int T, cudaStream_t st);
-void gl_add_norm_quant(float *h, const float *y, const float *wpost, const float *wnext, QX xq, float *xout, int T, cudaStream_t st);
+void gl_add_norm_quant(float *h, const float *y, int ny, int64_t ys, const float *wpost, const float *wnext, QX xq, float *xout, int T,
+                       cudaStream_t st);
+// glimmer_gemv.cu
+int gl_gemv(QW W, QX xq, int T, float *y, int64_t ldy, int64_t ys, cudaStream_t st);
 void gl_qk_prep(const float *qkvg, const float *q_norm, const float *k_norm, const int *pos, int rope, void *Kc, void *Vc, int ring,
                 void *qh, int T, cudaStream_t st);
 void gl_attention(const void *qh, const void *Kc, const void *Vc, int ring, const int *pos, int local, int nsplit, float *part,

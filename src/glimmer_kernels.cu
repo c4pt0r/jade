@@ -116,13 +116,19 @@ extern "C" void gl_norm_quant(const float *h, const float *w, float eps, QX xq, 
 
 // The sandwich step between two matmuls: h += rms(y) * wpost (eps 1e-8), then x = rms(h) * wnext (eps 1e-5) quantized
 // for the next matmul. One block per row; a thread keeps its 26 columns in registers across both reductions.
-__global__ void __launch_bounds__(GL_NT) gl_add_norm_quant_k(float *h, const float *y, const float *wpost, const float *wnext, QX xq,
-                                                          float *xout) {
+// y may come as ny partial sums (a GEMV's K slices, gl_gemv) ys floats apart, added here in slice order.
+__global__ void __launch_bounds__(GL_NT) gl_add_norm_quant_k(float *h, const float *y, int ny, int64_t ys, const float *wpost,
+                                                          const float *wnext, QX xq, float *xout) {
     PDL_ENTRY();
     const int64_t t = blockIdx.x;
     float v[GL_NC], ss = 0.f;
 #pragma unroll
-    for (int i = 0; i < GL_NC; i++) { v[i] = y[t * GL_HID + i * GL_NT + threadIdx.x]; ss += v[i] * v[i]; }
+    for (int i = 0; i < GL_NC; i++) {
+        const int64_t c = t * GL_HID + i * GL_NT + threadIdx.x;
+        v[i] = y[c];
+        for (int k = 1; k < ny; k++) v[i] += y[k * ys + c];
+        ss += v[i] * v[i];
+    }
     const float r1 = rsqrtf(block_sum<GL_NT / WARP>(ss) / GL_HID + GL_POST_EPS);
     ss = 0.f;
 #pragma unroll
@@ -141,9 +147,9 @@ __global__ void __launch_bounds__(GL_NT) gl_add_norm_quant_k(float *h, const flo
         quant32(x, xq, t, GL_HID, c);
     }
 }
-extern "C" void gl_add_norm_quant(float *h, const float *y, const float *wpost, const float *wnext, QX xq, float *xout, int T,
-                                  cudaStream_t st) {
-    launch(gl_add_norm_quant_k, dim3(T), dim3(GL_NT), st, h, y, wpost, wnext, xq, xout);
+extern "C" void gl_add_norm_quant(float *h, const float *y, int ny, int64_t ys, const float *wpost, const float *wnext, QX xq, float *xout,
+                                  int T, cudaStream_t st) {
+    launch(gl_add_norm_quant_k, dim3(T), dim3(GL_NT), st, h, y, ny, ys, wpost, wnext, xq, xout);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

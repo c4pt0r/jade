@@ -12,7 +12,7 @@ PYTHON ?= $(shell [ -x .venv/bin/python ] && echo .venv/bin/python || echo pytho
 B = build
 HOST = main model forward image prefill drafter policy serve prof tools glimmer
 LIBS = gguf requant safet
-CUDA_SRC = kernels prefill_kernels drafter_kernels glimmer_kernels
+CUDA_SRC = kernels prefill_kernels drafter_kernels glimmer_kernels glimmer_gemv
 OBJ = $(HOST:%=$(B)/%.o) $(LIBS:%=$(B)/%.o) $(CUDA_SRC:%=$(B)/%.o)
 
 all: jade qwen4
