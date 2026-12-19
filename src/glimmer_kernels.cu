@@ -450,15 +450,6 @@ __global__ void __launch_bounds__(256) gl_attn_k(const __half *q, const __half *
     // tile kt's K and V into buffer b: 16-byte cp.async per thread, zero-filled outside the block's keys lo .. hi (V must
     // not be NaN under p = 0)
     auto stage = [&](int kt, int b) {
-        if (kv4) {   // NVFP4 cache: 16-dimension blocks dequantized into the tile (synchronous loads)
-            for (int i = threadIdx.x; i < 2 * AT_KT * 8; i += blockDim.x) {
-                const int which = i / (AT_KT * 8), r = i % (AT_KT * 8), key = r / 8, j = r % 8, kp = kt * AT_KT + key;
-                const bool in = kp <= hi && kp >= lo;
-                const Kv4 v = kv4_load((const uint8_t *)(which ? Vc : Kc), ring, in ? kp % ring : 0, gkv, j);
-                kv4_store((which ? Vb[b] : Kb[b]) + key * AT_LD + j * 16, v, in);
-            }
-            return;
-        }
         for (int i = threadIdx.x; i < 2 * AT_KT * 16; i += blockDim.x) {
             const int which = i / (AT_KT * 16), r = i % (AT_KT * 16), key = r / 16, c = r % 16, kp = kt * AT_KT + key;
             const bool in = kp <= hi && kp >= lo;
@@ -468,7 +459,29 @@ __global__ void __launch_bounds__(256) gl_attn_k(const __half *q, const __half *
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
     };
-    if (kbeg < kend) stage(kbeg, 0);
+    // NVFP4 cache: a tile is 2 x 32 x 8 blocks of 16 dimensions, 2 a thread, loaded into registers one tile ahead
+    // (before the current tile's math) and dequantized into the other buffer after it
+    Kv4 pre[2];
+    bool pin[2];
+    auto ldk = [&](int kt) {
+#pragma unroll
+        for (int k = 0; k < 2; k++) {
+            const int i = threadIdx.x + k * 256, which = i / (AT_KT * 8), r = i % (AT_KT * 8), key = r / 8, j = r % 8, kp = kt * AT_KT + key;
+            pin[k] = kp <= hi && kp >= lo;
+            pre[k] = kv4_load((const uint8_t *)(which ? Vc : Kc), ring, pin[k] ? kp % ring : 0, gkv, j);
+        }
+    };
+    auto stk = [&](int b) {
+#pragma unroll
+        for (int k = 0; k < 2; k++) {
+            const int i = threadIdx.x + k * 256, which = i / (AT_KT * 8), r = i % (AT_KT * 8), key = r / 8, j = r % 8;
+            kv4_store((which ? Vb[b] : Kb[b]) + key * AT_LD + j * 16, pre[k], pin[k]);
+        }
+    };
+    if (kbeg < kend) {
+        if (kv4) { ldk(kbeg); stk(0); }
+        else stage(kbeg, 0);
+    }
     uint32_t qa[8][4];
     if (valid) {
         const __half *qb = q + ((int64_t)t * GL_NH + gkv * 16) * GL_HD;
@@ -487,13 +500,19 @@ __global__ void __launch_bounds__(256) gl_attn_k(const __half *q, const __half *
     const float sc = 1.4426950408889634f * 0.08838834764831845f;   // log2(e) / sqrt(128)
     for (int kt = kbeg; kt < kend; kt++) {
         const int kb = kt * AT_KT, b = (kt - kbeg) & 1;
-        if (kt + 1 < kend) {   // the next tile into the other buffer (free: the barrier at the end of the last step)
+        if (kv4) {
+            if (kt + 1 < kend) ldk(kt + 1);
+        } else if (kt + 1 < kend) {   // the next tile into the other buffer (free: the barrier at the end of the last step)
             stage(kt + 1, b ^ 1);
             asm volatile("cp.async.wait_group 1;" ::: "memory");
         } else asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();   // tile kt is in buffer b for every thread
         const __half *Ks = Kb[b], *Vs = Vb[b];
-        if (!valid || kb > pt || kb + AT_KT - 1 < lt) { __syncthreads(); continue; }   // no key of this tile for this row (warp-uniform)
+        if (!valid || kb > pt || kb + AT_KT - 1 < lt) {   // no key of this tile for this row (warp-uniform)
+            if (kv4 && kt + 1 < kend) stk(b ^ 1);
+            __syncthreads();
+            continue;
+        }
         float sv[4][4];
 #pragma unroll
         for (int n = 0; n < 4; n++) {
@@ -549,6 +568,7 @@ __global__ void __launch_bounds__(256) gl_attn_k(const __half *q, const __half *
                 mma_f16(acc[2 * nn + 1], a, b2, b3);
             }
         }
+        if (kv4 && kt + 1 < kend) stk(b ^ 1);   // (buffer b ^ 1: every warp was done with it at the last barrier)
         __syncthreads();   // every warp is done with buffer b before it is staged again
     }
     if (!valid) return;
