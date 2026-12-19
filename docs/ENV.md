@@ -48,6 +48,7 @@ Three groups:
 | `--ppl` | perplexity of the prompt under teacher forcing (tool) |
 | `--dfeval START` | offline DFlash2 acceptance on the prompt from position START (tool; as `tools/reference/dflash_ref.py`) |
 | `-h`, `--help` | usage |
+| `--model FILE.gguf` | another model, chosen by the file's GGUF architecture: `muse-glimmer` (Muse Glimmer 1.5, [GLIMMER.md](GLIMMER.md)). Takes `--ids`, `-n`, `--dump`, `--ppl` and the `GLIMMER_*` settings below |
 
 ## Project
 
@@ -134,6 +135,24 @@ Removed in jade (they were off by default and superseded): `QWEN4_MOEK` / `QWEN4
 `QWEN4_MOEDBG` (the fused one-launch MoE kernel, never faster), `QWEN4_CHAIN` (the one-launch DeltaNet chain, 1-2 ms
 slower a window), `QWEN4_NOXREG` / `QWEN4_XR_MIN` (the register-activation GEMV, disabled), `QWEN4_ATT_REF` (the old
 attention kernel), `QWEN4_NG_LOG`, `QWEN4_NOFDOWN` (use `QWEN4_NOFUSE`), `QWEN4_DF_NOFUSE`, `QWEN4_DF_DEBUG`.
+
+## Muse Glimmer (`jade --model FILE.gguf`)
+
+The Muse Glimmer 1.5 path ([GLIMMER.md](GLIMMER.md)) reads its own settings; the `QWEN4_*` ones do not apply to it.
+
+| variable | default | meaning |
+|---|---|---|
+| `GLIMMER_MAX_CTX` | 131072 | context length in tokens: sizes the global layers' K/V caches (13 layers x 1 KB a token, fp16) |
+| `GLIMMER_PF_CHUNK` | 4096 | prefill chunk (rows a prefill forward takes, 32 .. 16384); also sizes the local layers' K/V rings (2048 + chunk) |
+| `GLIMMER_PREFILL` | 1 | 0: prompts go through decode windows of 16 rows instead of the prefill GEMMs (*A/B*) |
+| `GLIMMER_ATT_REF` | 0 | 1: a scalar fp32 attention kernel instead of the tensor-core one (*A/B*, slow) |
+| `GLIMMER_PPL_CTX` | 512 | `--ppl`: tokens a chunk, as llama-perplexity's `-c` (*tool*) |
+| `GLIMMER_LOGITS_OUT` | `/tmp/glimmer-logits.bin` | `--dump`: where the last prompt row's logits go (fp32, 202048 values) (*tool*) |
+| `GLIMMER_DUMP_LAST`, `GLIMMER_DUMP_LAST_OUT` | 0, `/tmp/glimmer-last.bin` | the logits of the prompt's last N rows, [N][202048] fp32 (*tool*; `tools/glimmer_compare.py`) |
+| `GLIMMER_RNORM_OUT` | unset | file: the L2 norm of the residual after the embedding and every layer, [53][prompt] fp32 (*tool*) |
+| `GLIMMER_RESID_OUT` | unset | file: the residual itself, [53][prompt][6656] fp32; short prompts only (*debug*) |
+| `GLIMMER_PROF` | 0 | 1: the decode loop runs without its graph and times every kernel group with events, printing a table per step (*tool*) |
+| `GLIMMER_IDS_OUT` | unset | file: the prompt and the generated ids, comma-separated (*tool*) |
 
 ## Server: the other settings
 
