@@ -139,16 +139,16 @@ void gn_rows_h(const float *x, int64_t ldx, int cols, XH out, int T, cudaStream_
 void gn_add_parts(float *y, int64_t n, const float *p2, cudaStream_t st);
 void gl_rows_f16(const float *x, int64_t n, uint16_t *out, cudaStream_t st);
 void gl_qk_prep(const float *qkvg, int64_t ys, const float *q_norm, const float *k_norm, const int *pos, int rope, void *Kc, void *Vc,
-                int ring, void *qh, int T, GlPf pf, cudaStream_t st);
+                int ring, int kv4, void *qh, int T, GlPf pf, cudaStream_t st);
 void gl_attention(const void *qh, const void *Kc, const void *Vc, int ring, const int *pos, int local, int nsplit, int tps, float *part,
                   const float *qkvg, QX xq, float *out, int T, GlPf pf, cudaStream_t st);
-void gl_attn_splits(const void *qh, const void *Kc, const void *Vc, int ring, const int *pos, int local, int nsplit, int tps, float *part,
-                    int T, GlPf pf, cudaStream_t st);   // gl_attention without the merge
+void gl_attn_splits(const void *qh, const void *Kc, const void *Vc, int ring, int kv4, const int *pos, int local, int nsplit, int tps,
+                    float *part, int T, GlPf pf, cudaStream_t st);   // gl_attention without the merge (kv4: NVFP4 K / V)
 void gl_attention_ref(const void *qh, const void *Kc, const void *Vc, int ring, const int *pos, int local, float *part,
                       const float *qkvg, QX xq, float *out, int T, cudaStream_t st);
 void gl_softcap(float *logits, int64_t n, cudaStream_t st);
 // glimmer_pfattn.cu: the prefill chunk's attention (one split, for gl_merge_h)
-void gl_pf_attention(const void *qh, const void *Kc, const void *Vc, int ring, const int *pos, int local, float *part, int T,
+void gl_pf_attention(const void *qh, const void *Kc, const void *Vc, int ring, int kv4, const int *pos, int local, float *part, int T,
                      unsigned *counter, cudaStream_t st);
 void gl_nll(const float *logits, const int *target, int rows, float *nll, int *top1, cudaStream_t st);
 void gl_rownorm(const float *h, int T, float *out, cudaStream_t st);
@@ -176,8 +176,9 @@ typedef struct {
     NW nqkvg, no, ngu, ndown;    // the same from the NVFP4 checkpoint (GModel.nv)
     float gs_down;               // NVFP4: the down projection's static input global scale (1 / input_scale)
     float *attn_norm, *post_attn_norm, *ffn_norm, *post_ffn_norm, *q_norm, *k_norm;
-    uint16_t *K, *V;             // fp16 caches [ring][2 kv heads][128], position p at slot p % ring
+    uint16_t *K, *V;             // fp16 caches [ring][2 kv heads][128], position p at slot p % ring (kv4: NVFP4, glimmer_nv4.cuh)
     int ring;                    // slots: max_ctx (global) or GL_WIN + chunk (local, see glimmer.c)
+    int kv4;                     // the caches are NVFP4 (global layers with GLIMMER_KV4)
 } GLayer;
 
 typedef struct {

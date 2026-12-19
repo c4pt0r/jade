@@ -321,6 +321,13 @@ static void nv_vocab(GModel *m, const char *dir) {
     }
     free(js);
 }
+// the global layers' K / V in NVFP4: GLIMMER_KV4=1 / 0, by default when the context limit is above 256K (fp16 K / V
+// would not fit beside the weights much past that)
+static int gl_kv4(const GModel *m) {
+    static int v = -2;
+    if (v == -2) v = getenv("GLIMMER_KV4") && *getenv("GLIMMER_KV4") ? atoi(getenv("GLIMMER_KV4")) : -1;
+    return v >= 0 ? v : m->max_ctx > 262144;
+}
 static void gl_load_nv(GModel *m, const char *dir) {
     char path[1024];
     for (int i = 1; i <= NV_SHARDS; i++) {   // model-0000i-of-0000n.safetensors
@@ -369,8 +376,11 @@ static void gl_load_nv(GModel *m, const char *dir) {
         L->q_norm = upload(qn, sizeof qn);
         L->k_norm = upload(kn, sizeof kn);
         L->ring = L->local ? GL_WIN + m->chunk : m->max_ctx;
-        L->K = dalloc((size_t)L->ring * GL_KVD * 2);
-        L->V = dalloc((size_t)L->ring * GL_KVD * 2);
+        // GLIMMER_KV4=1: the global layers' K / V in NVFP4 (the checkpoint's trained KV recipe; 72 bytes a head instead
+        // of 256): codes [ring][2][64], then scales [ring][2][8]
+        L->kv4 = !L->local && gl_kv4(m);
+        L->K = dalloc((size_t)L->ring * (L->kv4 ? GL_NKV * 72 : GL_KVD * 2));
+        L->V = dalloc((size_t)L->ring * (L->kv4 ? GL_NKV * 72 : GL_KVD * 2));
         fprintf(stderr, "\rloading layer %d/%d  vram %.1f GiB", l + 1, GL_NL, vram_used / 1073741824.0);
     }
     const char *names[1] = {nm[0]};
@@ -473,7 +483,7 @@ static void gl_forward(GModel *m, int T, int pf) {
         GLayer *L = &m->L[l];
         int ny = 1;
         GP("qkvg", gl_mm(m, L->wqkvg, T, m->xq, m->qkvg, GL_QKVG, pf));
-        GP("qk_prep", gl_qk_prep(m->qkvg, 0, L->q_norm, L->k_norm, m->pos, L->local, L->K, L->V, L->ring, m->qh, T,
+        GP("qk_prep", gl_qk_prep(m->qkvg, 0, L->q_norm, L->k_norm, m->pos, L->local, L->K, L->V, L->ring, 0, m->qh, T,
                                  pf ? none : gl_pf(L->wo, 0, pf_mb[0]), st));
         // decode: split the keys (a local layer has at most GL_WIN + T - 1 of them); prefill: the chunk's rows fill the GPU
         int ns = pf ? 1 : L->local ? GL_ATT_SPLIT_LOCAL : m->att_ns, tps = pf ? 1 << 24 : L->local ? GL_ATT_TPS_LOCAL : GL_ATT_TPS_GLOBAL;
@@ -525,10 +535,10 @@ static void gl_forward_nv(GModel *m, int T, int pf) {
         int ny = 1;
         if (pf) GP("qkvg", gn_gemmh(L->nqkvg, m->xh, T, m->qkvg, GL_QKVG, st));
         else GP("qkvg", gn_gemvf(L->nqkvg, m->xf, GL_HID, T, m->qkvg, GL_QKVG, qys, st));
-        GP("qk_prep", gl_qk_prep(m->qkvg, qys, L->q_norm, L->k_norm, m->pos, L->local, L->K, L->V, L->ring, m->qh, T, none, st));
+        GP("qk_prep", gl_qk_prep(m->qkvg, qys, L->q_norm, L->k_norm, m->pos, L->local, L->K, L->V, L->ring, L->kv4, m->qh, T, none, st));
         const int ns = pf ? 1 : L->local ? GL_ATT_SPLIT_LOCAL : m->att_ns, tps = pf ? 1 << 24 : L->local ? GL_ATT_TPS_LOCAL : GL_ATT_TPS_GLOBAL;
-        if (pf && !att_ref) GP(L->local ? "attn_local" : "attn_global", gl_pf_attention(m->qh, L->K, L->V, L->ring, m->pos, L->local, m->part, T, m->pa_cnt, st));
-        else GP(L->local ? "attn_local" : "attn_global", gl_attn_splits(m->qh, L->K, L->V, L->ring, m->pos, L->local, ns, tps, m->part, T, none, st));
+        if (pf && !att_ref) GP(L->local ? "attn_local" : "attn_global", gl_pf_attention(m->qh, L->K, L->V, L->ring, L->kv4, m->pos, L->local, m->part, T, m->pa_cnt, st));
+        else GP(L->local ? "attn_local" : "attn_global", gl_attn_splits(m->qh, L->K, L->V, L->ring, L->kv4, m->pos, L->local, ns, tps, m->part, T, none, st));
         if (pf) GP("merge", gl_merge_h(m->part, ns, m->qkvg, qys, m->xh, T, st));
         else GP("merge", gl_merge_f(m->part, ns, m->qkvg, qys, m->xf, T, st));
         if (pf) GP("o_proj", gn_gemmh(L->no, m->xh, T, m->y, GL_HID, st));

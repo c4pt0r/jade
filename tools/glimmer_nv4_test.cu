@@ -312,8 +312,8 @@ int main() {
         CK(cudaMemcpy(dpos, &p0, 4, cudaMemcpyHostToDevice));
         __half *dq = up(q, (size_t)T * GL_NH * GL_HD), *dK = up(K, (size_t)ring * GL_KVD), *dV = up(V, (size_t)ring * GL_KVD);
         for (int which = 0; which < 2; which++) {
-        if (which) gl_pf_attention(dq, dK, dV, ring, dpos, local, part, T, cnt, 0);
-        else gl_attn_splits(dq, dK, dV, ring, dpos, local, 1, 1 << 24, part, T, GlPf{NULL, 0}, 0);
+        if (which) gl_pf_attention(dq, dK, dV, ring, 0, dpos, local, part, T, cnt, 0);
+        else gl_attn_splits(dq, dK, dV, ring, 0, dpos, local, 1, 1 << 24, part, T, GlPf{NULL, 0}, 0);
         CK(cudaDeviceSynchronize());
         float *o = (float *)malloc((size_t)T * GL_NH * (GL_HD + 2) * 4);
         CK(cudaMemcpy(o, part, (size_t)T * GL_NH * (GL_HD + 2) * 4, cudaMemcpyDeviceToHost));

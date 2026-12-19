@@ -71,17 +71,6 @@ __device__ __forceinline__ void mma_hh(uint32_t *c, uint32_t a0, uint32_t a1, ui
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
                  : "+r"(c[0]), "+r"(c[1]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
-// byte i of v (two e2m1 codes, the low nibble first) as two fp16 (the low nibble's in the low half)
-__device__ __forceinline__ uint32_t e2m1x2_h2(uint32_t v, int i) {
-    uint32_t r;
-    asm("{ .reg .b8 b; .reg .b32 t; shr.u32 t, %1, %2; cvt.u8.u32 b, t; cvt.rn.f16x2.e2m1x2 %0, b; }" : "=r"(r) : "r"(v), "r"(8 * i));
-    return r;
-}
-__device__ __forceinline__ uint32_t hmul2(uint32_t a, uint32_t b) {
-    uint32_t r;
-    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(r) : "r"(a), "r"(b));
-    return r;
-}
 // the low / high half of an f16x2 in both halves
 __device__ __forceinline__ uint32_t splat_lo(uint32_t v) { return __byte_perm(v, 0, 0x1010); }
 __device__ __forceinline__ uint32_t splat_hi(uint32_t v) { return __byte_perm(v, 0, 0x3232); }

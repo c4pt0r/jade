@@ -17,6 +17,7 @@
 #include <stdint.h>
 
 #include "glimmer.h"
+#include "glimmer_nv4.cuh"
 
 #define WARP 32
 #define PA_NW 12          // tokens (warps) of an item
@@ -54,8 +55,8 @@ __device__ __forceinline__ uint32_t pack_h2(float a, float b) {
     return *(uint32_t *)&h;
 }
 
-__global__ void __launch_bounds__(PA_NW * WARP, 1) gl_pfa_k(const __half *q, const __half *Kc, const __half *Vc, int ring, const int *pos,
-                                                         int local, float *part, int T, unsigned *counter) {
+__global__ void __launch_bounds__(PA_NW * WARP, 1) gl_pfa_k(const __half *q, const __half *Kc, const __half *Vc, int ring, int kv4,
+                                                         const int *pos, int local, float *part, int T, unsigned *counter) {
     extern __shared__ __align__(16) __half smh[];
     __shared__ int item_s;
     asm volatile("griddepcontrol.launch_dependents;");
@@ -77,6 +78,15 @@ __global__ void __launch_bounds__(PA_NW * WARP, 1) gl_pfa_k(const __half *q, con
         const int kbeg = lo / PA_KT, kend = hi / PA_KT + 1;
         auto stage = [&](int kt, int b) {   // tile kt's K and V into buffer b, zero outside the item's keys lo .. hi
             __half *dst0 = smh + b * PA_BUF;
+            if (kv4) {   // NVFP4 cache: 16-dimension blocks dequantized into the tile (synchronous loads)
+                for (int i = threadIdx.x; i < 2 * PA_KT * 8; i += PA_NW * WARP) {
+                    const int which = i / (PA_KT * 8), r = i % (PA_KT * 8), key = r / 8, j = r % 8, kp = kt * PA_KT + key;
+                    const bool in = kp <= hi && kp >= lo;
+                    const Kv4 v = kv4_load((const uint8_t *)(which ? Vc : Kc), ring, in ? kp % ring : 0, gkv, j);
+                    kv4_store(dst0 + which * PA_KT * PA_LD + key * PA_LD + j * 16, v, in);
+                }
+                return;
+            }
             for (int i = threadIdx.x; i < 2 * PA_KT * 16; i += PA_NW * WARP) {
                 const int which = i / (PA_KT * 16), r = i % (PA_KT * 16), key = r / 16, c = r % 16, kp = kt * PA_KT + key;
                 const bool in = kp <= hi && kp >= lo;
@@ -216,8 +226,8 @@ __global__ void __launch_bounds__(PA_NW * WARP, 1) gl_pfa_k(const __half *q, con
     }
 }
 // the prefill chunk's attention (T rows at *pos) into part as one split; counter: a device word for the work queue
-extern "C" void gl_pf_attention(const void *qh, const void *Kc, const void *Vc, int ring, const int *pos, int local, float *part, int T,
-                                unsigned *counter, cudaStream_t st) {
+extern "C" void gl_pf_attention(const void *qh, const void *Kc, const void *Vc, int ring, int kv4, const int *pos, int local, float *part,
+                                int T, unsigned *counter, cudaStream_t st) {
     static int nsm, init;
     const int smem = 2 * PA_BUF * 2;
     if (!init) {
@@ -228,5 +238,5 @@ extern "C" void gl_pf_attention(const void *qh, const void *Kc, const void *Vc, 
     cudaMemsetAsync(counter, 0, 4, st);
     const int items = 2 * ((T + PA_NW - 1) / PA_NW);
     launch_smem(gl_pfa_k, dim3(items < nsm ? items : nsm), dim3(PA_NW * WARP), smem, st, (const __half *)qh, (const __half *)Kc,
-                (const __half *)Vc, ring, pos, local, part, T, counter);
+                (const __half *)Vc, ring, kv4, pos, local, part, T, counter);
 }

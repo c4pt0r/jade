@@ -364,7 +364,7 @@ __device__ __forceinline__ void gl_rot(float &x, float &y, int p, int i) {
     y = a * cs.y + b * cs.x;
 }
 __global__ void __launch_bounds__(32) gl_qk_prep_k(const float *qkvg, int64_t ys, const float *q_norm, const float *k_norm, const int *pos,
-                                                  int rope, __half *Kc, __half *Vc, int ring, __half *qh, GlPf pf) {
+                                                  int rope, __half *Kc, __half *Vc, int ring, int kv4, __half *qh, GlPf pf) {
     PDL_LAUNCH();
     gl_prefetch(pf, blockIdx.x * gridDim.y + blockIdx.y, gridDim.x * gridDim.y);
     PDL_WAIT();
@@ -384,6 +384,13 @@ __global__ void __launch_bounds__(32) gl_qk_prep_k(const float *qkvg, int64_t ys
     }
     const int g = hd - GL_NH;
     const int64_t row = ((int64_t)(p % ring) * GL_NKV + g) * GL_HD;
+    if (kv4) {   // NVFP4 cache (the global layers with GLIMMER_KV4)
+        float4 vv = ((const float4 *)(qkvg + (int64_t)t * GL_QKVG + GL_QD + GL_KVD + g * GL_HD))[lane];
+        if (ys) vv = add4(vv, ((const float4 *)(qkvg + ys + (int64_t)t * GL_QKVG + GL_QD + GL_KVD + g * GL_HD))[lane]);
+        kv4_write((uint8_t *)Kc, ring, p % ring, g, lane, v);
+        kv4_write((uint8_t *)Vc, ring, p % ring, g, lane, vv);
+        return;
+    }
     *(uint2 *)(Kc + row + 4 * lane) = u;
     float4 vv = ((const float4 *)(qkvg + (int64_t)t * GL_QKVG + GL_QD + GL_KVD + g * GL_HD))[lane];
     if (ys) vv = add4(vv, ((const float4 *)(qkvg + ys + (int64_t)t * GL_QKVG + GL_QD + GL_KVD + g * GL_HD))[lane]);
@@ -391,8 +398,8 @@ __global__ void __launch_bounds__(32) gl_qk_prep_k(const float *qkvg, int64_t ys
     *(uint2 *)(Vc + row + 4 * lane) = make_uint2(*(uint32_t *)&lo, *(uint32_t *)&hi);
 }
 extern "C" void gl_qk_prep(const float *qkvg, int64_t ys, const float *q_norm, const float *k_norm, const int *pos, int rope, void *Kc,
-                           void *Vc, int ring, void *qh, int T, GlPf pf, cudaStream_t st) {
-    launch(gl_qk_prep_k, dim3(T, GL_NH + GL_NKV), dim3(32), st, qkvg, ys, q_norm, k_norm, pos, rope, (__half *)Kc, (__half *)Vc, ring,
+                           void *Vc, int ring, int kv4, void *qh, int T, GlPf pf, cudaStream_t st) {
+    launch(gl_qk_prep_k, dim3(T, GL_NH + GL_NKV), dim3(32), st, qkvg, ys, q_norm, k_norm, pos, rope, (__half *)Kc, (__half *)Vc, ring, kv4,
            (__half *)qh, pf);
 }
 
@@ -420,8 +427,8 @@ __device__ __forceinline__ uint32_t pack_h2(float a, float b) {
     __half2 h = __floats2half2_rn(a, b);
     return *(uint32_t *)&h;
 }
-__global__ void __launch_bounds__(256) gl_attn_k(const __half *q, const __half *Kc, const __half *Vc, int ring, const int *pos, int local,
-                                                int tps, float *part, int T, GlPf pf) {
+__global__ void __launch_bounds__(256) gl_attn_k(const __half *q, const __half *Kc, const __half *Vc, int ring, int kv4, const int *pos,
+                                                int local, int tps, float *part, int T, GlPf pf) {
     __shared__ __align__(16) __half Kb[2][AT_KT * AT_LD], Vb[2][AT_KT * AT_LD];   // two tile buffers (cp.async, one ahead)
     PDL_LAUNCH();
     gl_prefetch(pf, (blockIdx.z * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x, gridDim.x * gridDim.y * gridDim.z);
@@ -442,6 +449,15 @@ __global__ void __launch_bounds__(256) gl_attn_k(const __half *q, const __half *
     // tile kt's K and V into buffer b: 16-byte cp.async per thread, zero-filled outside the block's keys lo .. hi (V must
     // not be NaN under p = 0)
     auto stage = [&](int kt, int b) {
+        if (kv4) {   // NVFP4 cache: 16-dimension blocks dequantized into the tile (synchronous loads)
+            for (int i = threadIdx.x; i < 2 * AT_KT * 8; i += blockDim.x) {
+                const int which = i / (AT_KT * 8), r = i % (AT_KT * 8), key = r / 8, j = r % 8, kp = kt * AT_KT + key;
+                const bool in = kp <= hi && kp >= lo;
+                const Kv4 v = kv4_load((const uint8_t *)(which ? Vc : Kc), ring, in ? kp % ring : 0, gkv, j);
+                kv4_store((which ? Vb[b] : Kb[b]) + key * AT_LD + j * 16, v, in);
+            }
+            return;
+        }
         for (int i = threadIdx.x; i < 2 * AT_KT * 16; i += blockDim.x) {
             const int which = i / (AT_KT * 16), r = i % (AT_KT * 16), key = r / 16, c = r % 16, kp = kt * AT_KT + key;
             const bool in = kp <= hi && kp >= lo;
@@ -585,14 +601,14 @@ extern "C" void gl_attention(const void *qh, const void *Kc, const void *Vc, int
     // 8 warps a block whatever T: a narrow window's block would otherwise stage every K/V tile with one or two warps
     const int nw = 8;
     launch(gl_attn_k, dim3(nsplit, GL_NKV, (T + nw - 1) / nw), dim3(nw * WARP), st, (const __half *)qh, (const __half *)Kc,
-           (const __half *)Vc, ring, pos, local, tps, part, T, pf);
+           (const __half *)Vc, ring, 0, pos, local, tps, part, T, pf);
     launch(gl_merge_k, dim3(T, GL_NH), dim3(GL_HD), st, (const float *)part, nsplit, T, qkvg, (int64_t)0, xq, out, (__half *)NULL);
 }
-extern "C" void gl_attn_splits(const void *qh, const void *Kc, const void *Vc, int ring, const int *pos, int local, int nsplit, int tps,
-                               float *part, int T, GlPf pf, cudaStream_t st) {
+extern "C" void gl_attn_splits(const void *qh, const void *Kc, const void *Vc, int ring, int kv4, const int *pos, int local, int nsplit,
+                               int tps, float *part, int T, GlPf pf, cudaStream_t st) {
     const int nw = 8;
     launch(gl_attn_k, dim3(nsplit, GL_NKV, (T + nw - 1) / nw), dim3(nw * WARP), st, (const __half *)qh, (const __half *)Kc,
-           (const __half *)Vc, ring, pos, local, tps, part, T, pf);
+           (const __half *)Vc, ring, kv4, pos, local, tps, part, T, pf);
 }
 // the merge for the NVFP4 path: one block of 1024 threads a row (head h = warp, 4 dimensions a lane), the splits
 // combined as gl_merge_k does, times sigmoid(gate) (gys: the gate's second partial, 0: none), then the row as XH
