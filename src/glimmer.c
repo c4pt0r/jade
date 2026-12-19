@@ -12,14 +12,27 @@
 #include <stdarg.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "glimmer.h"
 #include "jade.h"
+#include "safet.h"
 
 static int env_int(const char *k, int def) { return getenv(k) && *getenv(k) ? atoi(getenv(k)) : def; }
 
 int glimmer_gguf(const char *path) {
+    struct stat sb;
+    if (stat(path, &sb) == 0 && S_ISDIR(sb.st_mode)) {   // the NVFP4 checkpoint's directory: config.json names the model type
+        char cp[1024], buf[4096] = {0};
+        snprintf(cp, sizeof cp, "%s/config.json", path);
+        FILE *f = fopen(cp, "r");
+        if (!f) return 0;
+        size_t n = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[n] = 0;
+        return strstr(buf, "\"muse_glimmer\"") != NULL;
+    }
     GGUF g;
     if (gguf_open(&g, path)) return 0;
     const char *s;
@@ -106,6 +119,17 @@ static void gl_load(GModel *m, const char *path) {
     m->embed = upload(e->data, e->nbytes);
     m->lm_head = STACK(gt(m, "output.weight"));
     m->out_norm = vecf(gt(m, "output_norm.weight"));
+    const char *s;
+    uint64_t len = gguf_str_at(&m->g, "tokenizer.ggml.tokens", 0, &s);
+    for (int i = 0; i < GL_VOCAB && len; i++) {   // walk the string array once
+        m->vocab_str[i] = s;
+        m->vocab_len[i] = (int)len;
+        s += len;
+        len = *(const uint64_t *)s;
+        s += 8;
+    }
+}
+static void gl_buffers(GModel *m) {
 
     const int R = m->chunk > MAXT ? m->chunk : MAXT;
     m->h = dalloc((size_t)R * GL_HID * 4);
@@ -116,11 +140,16 @@ static void gl_load(GModel *m, const char *path) {
     m->wgraph = calloc((size_t)(m->max_ctx / GL_CTX_BUCKET + 2) * (MAXT + 1), sizeof(cudaGraphExec_t));
     m->part = dalloc((pd > pp ? pd : pp) * GL_NH * (GL_HD + 2) * 4);
     m->gu = dalloc((size_t)MAXT * 2 * GL_FF * 4);
-    m->logits = dalloc((size_t)MAXT * GL_VOCAB * 4);
+    m->logits = dalloc((size_t)MAXT * GL_VOCAB * 4 * (m->nv ? 2 : 1));   // NVFP4: lm_head's two K slices
     size_t xn = (size_t)R * GL_HID > (size_t)MAXT * GL_FF ? (size_t)R * GL_HID : (size_t)MAXT * GL_FF;
     m->xq.q = dalloc(xn); m->xq.d = dalloc(xn / 32 * 4); m->xq.s = dalloc(xn / 16 * 4);
     xn = (size_t)m->chunk * GL_FF;
-    m->hq.q = dalloc(xn); m->hq.d = dalloc(xn / 32 * 4); m->hq.s = dalloc(xn / 16 * 4);
+    if (!m->nv) { m->hq.q = dalloc(xn); m->hq.d = dalloc(xn / 32 * 4); m->hq.s = dalloc(xn / 16 * 4); }
+    if (m->nv) {   // the NVFP4 path's activation rows (the matmul inputs of a chunk or window)
+        m->x4.q = dalloc((size_t)R * GL_HID / 2); m->x4.s = dalloc((size_t)R * GL_HID / 16); m->x4.r = dalloc((size_t)R * 4);
+        m->h4.q = dalloc((size_t)R * GL_FF / 2); m->h4.s = dalloc((size_t)R * GL_FF / 16); m->h4.r = dalloc((size_t)R * 4);
+        m->xh.h = dalloc((size_t)R * GL_HID * 2); m->xh.r = dalloc((size_t)R * 4);
+    }
     m->tokens = dalloc((size_t)m->max_ctx * 4);
     m->pos = dalloc(4);
     m->pos_tmp = dalloc(4);
@@ -137,17 +166,209 @@ static void gl_load(GModel *m, const char *path) {
     }
     CK(cudaStreamCreateWithFlags(&m->st, cudaStreamNonBlocking));
     k_pf_gemm_init();
-    const char *s;
-    uint64_t len = gguf_str_at(&m->g, "tokenizer.ggml.tokens", 0, &s);
-    for (int i = 0; i < GL_VOCAB && len; i++) {   // walk the string array once
-        m->vocab_str[i] = s;
-        m->vocab_len[i] = (int)len;
-        s += len;
-        len = *(const uint64_t *)s;
-        s += 8;
-    }
     CK(cudaDeviceSynchronize());   // (dalloc's zero fills run on the legacy stream, which m->st does not wait for)
     fprintf(stderr, " done. VRAM %.1f GiB\n", vram_used / 1073741824.0);
+}
+
+
+// ---------------------------------------------------------------------------------------------------------------
+// The NVFP4 checkpoint (ModelOpt safetensors, `--model DIR`): the same model, its QAT NVFP4 weights (docs/GLIMMER.md
+// section 13). What the loader does to match the GGUF conventions the kernels follow: q / k rows go from the
+// checkpoint's rotate-half layout to interleaved pairs (as llama.cpp's converter permutes them), the four layer norms
+// become 1 + w, q_norm = qk_scale_factor and k_norm = ones are synthesized; matrices sharing an input are stacked (they
+// share their tensor scale in this checkpoint, which the loader checks); the W4A16 matrices' codes are permuted into
+// the fp16 fragment order on the device (gn_perm).
+// ---------------------------------------------------------------------------------------------------------------
+#define NV_SHARDS 16
+static SafeT nv_sh[NV_SHARDS];
+static int nv_nsh;
+static const void *nv_get(const char *name, const char *dt, int64_t *shape, int *nd) {
+    char d[8];
+    for (int i = 0; i < nv_nsh; i++) {
+        const void *p = safet_get(&nv_sh[i], name, d, shape, nd);
+        if (p) {
+            if (dt && strcmp(d, dt)) { fprintf(stderr, "%s: dtype %s, expected %s\n", name, d, dt); exit(1); }
+            return p;
+        }
+    }
+    fprintf(stderr, "missing tensor %s\n", name);
+    exit(1);
+}
+static float nv_f32(const char *name) {
+    int64_t sh[4];
+    int nd;
+    return *(const float *)nv_get(name, "F32", sh, &nd);
+}
+static float bf16f(uint16_t v) {
+    uint32_t u = (uint32_t)v << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+// a BF16 norm vector as fp32 (plus add: the layer norms' 1 + w)
+static float *nv_vec(const char *name, float add) {
+    int64_t sh[4];
+    int nd;
+    const uint16_t *p = nv_get(name, "BF16", sh, &nd);
+    float *v = malloc(sh[0] * 4);
+    for (int64_t i = 0; i < sh[0]; i++) v[i] = bf16f(p[i]) + add;
+    float *d = upload(v, sh[0] * 4);
+    free(v);
+    return d;
+}
+// matrices of one width stacked along rows into one NW (rows [codes | scales]); qk: rows permuted per head of 128
+// from rotate-half to interleaved pairs (row 2i + j of a head <- row 64 j + i)
+static NW nv_mat(int n, const char **names, const int *qk, int perm) {
+    int64_t rows = 0, cols = 0, sh[4];
+    int nd;
+    float g = 0.f;
+    for (int k = 0; k < n; k++) {
+        char nm[160];
+        nv_get(names[k], "U8", sh, &nd);
+        if (k && sh[1] * 2 != cols) { fprintf(stderr, "%s: width\n", names[k]); exit(1); }
+        cols = sh[1] * 2;
+        rows += sh[0];
+        snprintf(nm, sizeof nm, "%s_scale_2", names[k]);
+        const float gk = nv_f32(nm);
+        if (k && gk != g) { fprintf(stderr, "%s: tensor scale %g differs from %g\n", names[k], gk, g); exit(1); }
+        g = gk;
+    }
+    const int64_t ld = NW_LD(cols);
+    uint8_t *buf = malloc(rows * ld);
+    int64_t r0 = 0;
+    for (int k = 0; k < n; k++) {
+        char nm[160];
+        const uint8_t *q = nv_get(names[k], "U8", sh, &nd);
+        const int64_t nr = sh[0];
+        snprintf(nm, sizeof nm, "%s_scale", names[k]);
+        const uint8_t *sc = nv_get(nm, "F8_E4M3", sh, &nd);
+        for (int64_t r = 0; r < nr; r++) {
+            int64_t src = r;
+            if (qk && qk[k]) { const int64_t hd = r / GL_HD, i = (r % GL_HD) / 2, j = r % 2; src = hd * GL_HD + j * (GL_HD / 2) + i; }
+            memcpy(buf + (r0 + r) * ld, q + src * (cols / 2), cols / 2);
+            memcpy(buf + (r0 + r) * ld + cols / 2, sc + src * (cols / 16), cols / 16);
+        }
+        r0 += nr;
+    }
+    NW w = {(int)rows, (int)cols, upload(buf, rows * ld), g, perm};
+    free(buf);
+    if (perm) gn_perm(w.w, rows, (int)cols, 0);
+    return w;
+}
+// the vocabulary's strings from tokenizer.json (model.vocab and added_tokens), for printing tokens
+static char *nv_vocab_buf;
+static void nv_vocab(GModel *m, const char *dir) {
+    char path[1024];
+    snprintf(path, sizeof path, "%s/tokenizer.json", dir);
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "%s: no tokenizer.json, tokens print as ids\n", dir); return; }
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *js = malloc(n + 1);
+    js[fread(js, 1, n, f)] = 0;
+    fclose(f);
+    nv_vocab_buf = malloc(n + 1);
+    char *o = nv_vocab_buf;
+    // a JSON string at p (after its quote) unescaped into o; returns the position after the closing quote
+    #define JSTR(p) ({ const char *q_ = (p); char *s_ = o; while (*q_ && *q_ != '"') { \
+        if (*q_ != '\\') { *o++ = *q_++; continue; } q_++; char c_ = *q_++; \
+        if (c_ == 'u') { unsigned cp_ = (unsigned)strtoul((char[5]){q_[0], q_[1], q_[2], q_[3], 0}, NULL, 16); q_ += 4; \
+            if (cp_ >= 0xD800 && cp_ < 0xDC00 && q_[0] == '\\' && q_[1] == 'u') { \
+                unsigned lo_ = (unsigned)strtoul((char[5]){q_[2], q_[3], q_[4], q_[5], 0}, NULL, 16); q_ += 6; cp_ = 0x10000 + ((cp_ - 0xD800) << 10) + (lo_ - 0xDC00); } \
+            if (cp_ < 0x80) *o++ = (char)cp_; else if (cp_ < 0x800) { *o++ = (char)(0xC0 | cp_ >> 6); *o++ = (char)(0x80 | (cp_ & 63)); } \
+            else if (cp_ < 0x10000) { *o++ = (char)(0xE0 | cp_ >> 12); *o++ = (char)(0x80 | ((cp_ >> 6) & 63)); *o++ = (char)(0x80 | (cp_ & 63)); } \
+            else { *o++ = (char)(0xF0 | cp_ >> 18); *o++ = (char)(0x80 | ((cp_ >> 12) & 63)); *o++ = (char)(0x80 | ((cp_ >> 6) & 63)); *o++ = (char)(0x80 | (cp_ & 63)); } } \
+        else *o++ = c_ == 'n' ? '\n' : c_ == 't' ? '\t' : c_ == 'r' ? '\r' : c_ == 'b' ? '\b' : c_ == 'f' ? '\f' : c_; } \
+        s_; })
+    const char *v = strstr(js, "\"vocab\"");
+    if (v && (v = strchr(v, '{'))) {
+        v++;
+        while (*v) {
+            while (*v && *v != '"' && *v != '}') v++;
+            if (*v != '"') break;
+            const char *p = v + 1;
+            char *str = JSTR(p);
+            int len = (int)(o - str);
+            while (*p && *p != '"') p++;   // (JSTR stopped at the closing quote)
+            p++;
+            while (*p == ':' || *p == ' ') p++;
+            const long id = strtol(p, (char **)&v, 10);
+            if (id >= 0 && id < GL_VOCAB) { m->vocab_str[id] = str; m->vocab_len[id] = len; }
+            while (*v == ',' || *v == ' ' || *v == '\n') v++;
+        }
+    }
+    for (const char *a = strstr(js, "\"added_tokens\""); a && (a = strstr(a, "\"id\":"));) {
+        const long id = strtol(a + 5, NULL, 10);
+        const char *c = strstr(a, "\"content\":");
+        if (!c) break;
+        c = strchr(c + 10, '"') + 1;
+        char *str = JSTR(c);
+        if (id >= 0 && id < GL_VOCAB) { m->vocab_str[id] = str; m->vocab_len[id] = (int)(o - str); }
+        a = c;
+    }
+    #undef JSTR
+    free(js);
+}
+static void gl_load_nv(GModel *m, const char *dir) {
+    char path[1024];
+    for (int i = 1; i <= NV_SHARDS; i++) {   // model-0000i-of-0000n.safetensors
+        int found = 0;
+        for (int n = i; n <= NV_SHARDS && !found; n++) {
+            snprintf(path, sizeof path, "%s/model-%05d-of-%05d.safetensors", dir, i, n);
+            if (access(path, R_OK) == 0) found = !safet_open(&nv_sh[nv_nsh++], path);
+        }
+        if (!found) break;
+    }
+    if (!nv_nsh) { fprintf(stderr, "%s: no model-*.safetensors\n", dir); exit(1); }
+    m->nv = 1;
+    gl_set_rope(500000.0, m->max_ctx + 2 * MAXT);
+    const char *P = "model.language_model.";
+    char nm[8][160];
+    for (int l = 0; l < GL_NL; l++) {
+        GLayer *L = &m->L[l];
+        L->local = l % 4 != 3;
+        const char *pq[4] = {"q", "k", "v", "gate"};
+        const char *names[4];
+        for (int k = 0; k < 4; k++) { snprintf(nm[k], 160, "%slayers.%d.self_attn.%s_proj.weight", P, l, pq[k]); names[k] = nm[k]; }
+        const int qk[4] = {1, 1, 0, 0};
+        L->nqkvg = nv_mat(4, names, qk, 1);
+        snprintf(nm[0], 160, "%slayers.%d.self_attn.o_proj.weight", P, l);
+        names[0] = nm[0];
+        L->no = nv_mat(1, names, NULL, 1);
+        snprintf(nm[0], 160, "%slayers.%d.mlp.gate_proj.weight", P, l);
+        snprintf(nm[1], 160, "%slayers.%d.mlp.up_proj.weight", P, l);
+        names[1] = nm[1];
+        L->ngu = nv_mat(2, names, NULL, 0);
+        snprintf(nm[0], 160, "%slayers.%d.mlp.down_proj.weight", P, l);
+        L->ndown = nv_mat(1, names, NULL, 0);
+        snprintf(nm[0], 160, "%slayers.%d.mlp.down_proj.input_scale", P, l);
+        L->gs_down = 1.f / nv_f32(nm[0]);
+        snprintf(nm[0], 160, "%slayers.%d.input_layernorm.weight", P, l);
+        L->attn_norm = nv_vec(nm[0], 1.f);
+        snprintf(nm[0], 160, "%slayers.%d.post_attention_layernorm.weight", P, l);
+        L->post_attn_norm = nv_vec(nm[0], 1.f);
+        snprintf(nm[0], 160, "%slayers.%d.pre_feedforward_layernorm.weight", P, l);
+        L->ffn_norm = nv_vec(nm[0], 1.f);
+        snprintf(nm[0], 160, "%slayers.%d.post_feedforward_layernorm.weight", P, l);
+        L->post_ffn_norm = nv_vec(nm[0], 1.f);
+        float qn[GL_HD], kn[GL_HD];
+        for (int i = 0; i < GL_HD; i++) { qn[i] = 3.87f; kn[i] = 1.f; }
+        L->q_norm = upload(qn, sizeof qn);
+        L->k_norm = upload(kn, sizeof kn);
+        L->ring = L->local ? GL_WIN + m->chunk : m->max_ctx;
+        L->K = dalloc((size_t)L->ring * GL_KVD * 2);
+        L->V = dalloc((size_t)L->ring * GL_KVD * 2);
+        fprintf(stderr, "\rloading layer %d/%d  vram %.1f GiB", l + 1, GL_NL, vram_used / 1073741824.0);
+    }
+    const char *names[1] = {nm[0]};
+    snprintf(nm[0], 160, "%sembed_tokens.weight", P);
+    m->nembed = nv_mat(1, names, NULL, 0);
+    snprintf(nm[0], 160, "lm_head.weight");
+    m->nlm_head = nv_mat(1, names, NULL, 1);
+    snprintf(nm[0], 160, "%snorm.weight", P);
+    m->out_norm = nv_vec(nm[0], 0.f);
+    nv_vocab(m, dir);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -219,7 +440,9 @@ static GlPf gl_pf(QW W, int64_t off, int mb) {
     r.n = n & ~(int64_t)15;
     return r;
 }
+static void gl_forward_nv(GModel *m, int T, int pf);
 static void gl_forward(GModel *m, int T, int pf) {
+    if (m->nv) { gl_forward_nv(m, T, pf); return; }
     cudaStream_t st = m->st;
     if (att_ref < 0) att_ref = env_int("GLIMMER_ATT_REF", 0);
     if (pf_mb[0] < 0) {
@@ -238,7 +461,7 @@ static void gl_forward(GModel *m, int T, int pf) {
         GLayer *L = &m->L[l];
         int ny = 1;
         GP("qkvg", gl_mm(m, L->wqkvg, T, m->xq, m->qkvg, GL_QKVG, pf));
-        GP("qk_prep", gl_qk_prep(m->qkvg, L->q_norm, L->k_norm, m->pos, L->local, L->K, L->V, L->ring, m->qh, T,
+        GP("qk_prep", gl_qk_prep(m->qkvg, 0, L->q_norm, L->k_norm, m->pos, L->local, L->K, L->V, L->ring, m->qh, T,
                                  pf ? none : gl_pf(L->wo, 0, pf_mb[0]), st));
         // decode: split the keys (a local layer has at most GL_WIN + T - 1 of them); prefill: the chunk's rows fill the GPU
         int ns = pf ? 1 : L->local ? GL_ATT_SPLIT_LOCAL : m->att_ns, tps = pf ? 1 << 24 : L->local ? GL_ATT_TPS_LOCAL : GL_ATT_TPS_GLOBAL;
@@ -263,10 +486,64 @@ static void gl_forward(GModel *m, int T, int pf) {
             GP("taps", gd_tap(m->h + (size_t)m->tap_r0 * GL_HID, T - m->tap_r0, m->gd->taps, l / 12, st));
     }
 }
+
+// The forward on the NVFP4 weights: the same sequence as gl_forward with the NVFP4 matmuls (glimmer_nv4.cu). The
+// attention projections take fp16 rows (XH, W4A16), the FFN NVFP4 rows (XF4, W4A4): the norm after o_proj writes the
+// gate/up input with its dynamic per-row global scale, the down projection's input is quantized with the layer's
+// static scale (in the gate/up GEMM's epilogue at prefill, gl_swiglu_f4 at decode). Decode GEMVs leave partial
+// outputs (2 K slices for W4A16, 3 for down) that their consumers add in order.
+static int down_dyn = -1;   // GLIMMER_DOWN_DYN=1: decode windows quantize the down input with its dynamic row scale (A/B)
+static void gl_forward_nv(GModel *m, int T, int pf) {
+    cudaStream_t st = m->st;
+    if (att_ref < 0) att_ref = env_int("GLIMMER_ATT_REF", 0);
+    if (down_dyn < 0) down_dyn = env_int("GLIMMER_DOWN_DYN", 0);
+    const GlPf none = {NULL, 0};
+    GlOut oh = {GO_XH}, o4 = {GO_XF4};
+    oh.h = m->xh;
+    o4.f = m->x4;
+    const int64_t qys = pf ? 0 : (int64_t)MAXT * GL_QKVG, yys = (int64_t)MAXT * GL_HID;
+    GP("embed+norm", gn_embed(m->nembed, m->tokens, m->pos, m->h, T, 1, st));
+    after_layer(m, 0, T);
+    GP("embed+norm", gl_norm_out(m->h, m->L[0].attn_norm, GL_EPS, oh, T, st));
+    for (int l = 0; l < GL_NL; l++) {
+        GLayer *L = &m->L[l];
+        int ny = 1;
+        if (pf) GP("qkvg", gn_gemmh(L->nqkvg, m->xh, T, m->qkvg, GL_QKVG, st));
+        else GP("qkvg", gn_gemvh(L->nqkvg, m->xh, T, m->qkvg, GL_QKVG, qys, st));
+        GP("qk_prep", gl_qk_prep(m->qkvg, qys, L->q_norm, L->k_norm, m->pos, L->local, L->K, L->V, L->ring, m->qh, T, none, st));
+        const int ns = pf ? 1 : L->local ? GL_ATT_SPLIT_LOCAL : m->att_ns, tps = pf ? 1 << 24 : L->local ? GL_ATT_TPS_LOCAL : GL_ATT_TPS_GLOBAL;
+        GP(L->local ? "attn_local" : "attn_global", gl_attn_splits(m->qh, L->K, L->V, L->ring, m->pos, L->local, ns, tps, m->part, T, none, st));
+        GP("merge", gl_merge_h(m->part, ns, m->qkvg, qys, m->xh, T, st));
+        if (pf) GP("o_proj", gn_gemmh(L->no, m->xh, T, m->y, GL_HID, st));
+        else GP("o_proj", ny = gn_gemvh(L->no, m->xh, T, m->y, GL_HID, yys, st));
+        GP("norms", gl_add_norm_out(m->h, m->y, ny, yys, L->post_attn_norm, L->ffn_norm, o4, T, none, st));
+        if (pf) {
+            GP("gate_up", gn_gemm4_swiglu(L->ngu, m->x4, T, L->gs_down, m->h4, st));
+            GP("down", gn_gemm4(L->ndown, m->h4, T, m->y, GL_HID, st));
+            ny = 1;
+        } else {
+            GP("gate_up", gn_gemv4(L->ngu, m->x4, T, m->gu, 2 * GL_FF, 0, st));
+            GP("swiglu_q", gl_swiglu_f4(m->gu, T, down_dyn ? 0.f : L->gs_down, m->h4, none, st));
+            GP("down", ny = gn_gemv4(L->ndown, m->h4, T, m->y, GL_HID, yys, st));
+        }
+        GP("norms", gl_add_norm_out(m->h, m->y, ny, yys, L->post_ffn_norm, l + 1 < GL_NL ? m->L[l + 1].attn_norm : m->out_norm, oh, T,
+                                    none, st));
+        after_layer(m, l + 1, T);
+        if (m->gd && l % 12 == 1 && m->tap_r0 < T)
+            GP("taps", gd_tap(m->h + (size_t)m->tap_r0 * GL_HID, T - m->tap_r0, m->gd->taps, l / 12, st));
+    }
+}
+// NVFP4: lm_head of rows r0 .. r0 + n - 1 of the final-norm rows (XH) into m->logits (raw; two K slices added)
+static void gl_lm_nv(GModel *m, int r0, int n) {
+    XH x = {m->xh.h + (size_t)r0 * GL_HID, m->xh.r + r0};
+    gn_gemvh(m->nlm_head, x, n, m->logits, GL_VOCAB, (int64_t)MAXT * GL_VOCAB, m->st);
+    gn_add_parts(m->logits, (int64_t)n * GL_VOCAB, m->logits + (size_t)MAXT * GL_VOCAB, m->st);
+}
 // logits (softcapped) of rows r0 .. r0 + n - 1 of the final-norm rows in xq into m->logits rows 0.., greedy ids into out_tok
 static void gl_head(GModel *m, int r0, int n) {
     QX x = qx_rows(m->xq, r0, GL_HID);
-    GP("lm_head", gl_mm(m, m->lm_head, n, x, m->logits, GL_VOCAB, 0));
+    if (m->nv) GP("lm_head", gl_lm_nv(m, r0, n));
+    else GP("lm_head", gl_mm(m, m->lm_head, n, x, m->logits, GL_VOCAB, 0));
     GP("softcap+argmax", gl_softcap(m->logits, (int64_t)n * GL_VOCAB, m->st); k_argmax(m->logits, GL_VOCAB, m->out_tok, n, m->st));
 }
 
@@ -274,7 +551,8 @@ static void gl_head(GModel *m, int r0, int n) {
 // out_tok; row r draws with the uniform of position *pos + r (the position it is computed at, as every window does)
 static void gl_head_sample(GModel *m, int r0, int n, const int *pos) {
     QX x = qx_rows(m->xq, r0, GL_HID);
-    GP("lm_head", gl_mm(m, m->lm_head, n, x, m->logits, GL_VOCAB, 0));
+    if (m->nv) GP("lm_head", gl_lm_nv(m, r0, n));
+    else GP("lm_head", gl_mm(m, m->lm_head, n, x, m->logits, GL_VOCAB, 0));
     GP("softcap+sample", gl_softcap(m->logits, (int64_t)n * GL_VOCAB, m->st); k_sample(m->logits, GL_VOCAB, m->out_tok, n, m->samp, pos, m->st));
 }
 
@@ -358,7 +636,14 @@ static int gl_ppl(GModel *m, const int *ids, int np) {
                 int k = p0 + T - r < PPL_SUB ? p0 + T - r : PPL_SUB;
                 if (r + k > nctx - 1) k = nctx - 1 - r;
                 QX x = qx_rows(m->xq, r - p0, GL_HID);
-                if (k > MAXT) k_pf_gemm(m->lm_head, k, NULL, NULL, 0, NULL, NULL, x, lg, GL_VOCAB, m->st);
+                if (m->nv) {
+                    XH xh = {m->xh.h + (size_t)(r - p0) * GL_HID, m->xh.r + (r - p0)};
+                    if (k > MAXT) gn_gemmh(m->nlm_head, xh, k, lg, GL_VOCAB, m->st);
+                    else {
+                        gn_gemvh(m->nlm_head, xh, k, lg, GL_VOCAB, (int64_t)MAXT * GL_VOCAB, m->st);
+                        gn_add_parts(lg, (int64_t)k * GL_VOCAB, lg + (size_t)MAXT * GL_VOCAB, m->st);
+                    }
+                } else if (k > MAXT) k_pf_gemm(m->lm_head, k, NULL, NULL, 0, NULL, NULL, x, lg, GL_VOCAB, m->st);
                 else
                     for (int i = 0; i < k; i += MAXT) {
                         const int n = k - i < MAXT ? k - i : MAXT;
@@ -713,7 +998,10 @@ int glimmer_main(int argc, char **argv) {
         }
     }
     double t0 = now();
-    gl_load(m, path);
+    struct stat sb;
+    if (stat(path, &sb) == 0 && S_ISDIR(sb.st_mode)) gl_load_nv(m, path);
+    else gl_load(m, path);
+    gl_buffers(m);
     fprintf(stderr, "loaded in %.1f s; context %d, prefill chunk %d\n", now() - t0, m->max_ctx, m->chunk);
     if (serve) {
         if (draft && *draft) m->gd = gd_load(m, draft);
@@ -739,6 +1027,18 @@ int glimmer_main(int argc, char **argv) {
     float *dl = dump_last ? malloc((size_t)dump_last * GL_VOCAB * 4) : NULL;
     if (np + n_gen > m->max_ctx) n_gen = m->max_ctx - np;
 
+    if (env_int("GLIMMER_PFPROF", 0)) {   // per-group GPU time of a prefill (events, uncaptured; after a warm-up prefill)
+        gl_prefill(m, prompt, np, 0, NULL);
+        memset(gp_name, 0, sizeof gp_name);
+        memset(gp_ms, 0, sizeof gp_ms);
+        gprof = 1;
+        gl_prefill(m, prompt, np, 0, NULL);
+        gprof = 0;
+        double tot = 0;
+        for (int j = 0; j < 16 && gp_name[j]; j++) tot += gp_ms[j];
+        for (int j = 0; j < 16 && gp_name[j]; j++) fprintf(stderr, "  %-15s %9.2f ms  %5.1f%%\n", gp_name[j], gp_ms[j], 100 * gp_ms[j] / tot);
+        fprintf(stderr, "  total %.2f ms (%d tokens)\n", tot, np);
+    }
     t0 = now();
     int tok = gl_prefill(m, prompt, np, dump_last, dl);
     double t1 = now();

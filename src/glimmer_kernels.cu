@@ -12,6 +12,7 @@
 #include <stdint.h>
 
 #include "glimmer.h"
+#include "glimmer_nv4.cuh"
 
 #define WARP 32
 #define PDL_ENTRY() do { asm volatile("griddepcontrol.launch_dependents;"); asm volatile("griddepcontrol.wait;" ::: "memory"); } while (0)
@@ -157,8 +158,57 @@ __device__ __forceinline__ void quant4(float4 v, QX q, int64_t r, int cols, int 
     if ((c & 15) == 0) q.s[r * (cols / 16) + c / 16] = d * (float)s;
     if ((c & 31) == 0) q.d[r * (cols / 32) + c / 32] = d;
 }
+// max over a block of NW warps; every thread gets it
+template <int NW>
+__device__ float block_max(float v) {
+    __shared__ float tmpm[NW];
+    v = warp_max(v);
+    __syncthreads();
+    if (threadIdx.x % WARP == 0) tmpm[threadIdx.x / WARP] = v;
+    __syncthreads();
+    float s = 0.f;
+#pragma unroll
+    for (int i = 0; i < NW; i++) s = fmaxf(s, tmpm[i]);
+    return s;
+}
+// a row's values (NW warps, each thread 4 consecutive columns at c of each of its float4s) for the next matmul as o
+// asks: int8 per 32 (QX), fp16 with a power-of-two row scale (XH: |h| <= GN_HMAX), or NVFP4 with the dynamic row
+// global scale 2688 / amax (XF4)
+template <int NW, int NV>
+__device__ __forceinline__ void row_out(const float4 *x, const int *c, const GlOut &o, int64_t t, int cols) {
+    if (o.kind == GO_QX) {
+#pragma unroll
+        for (int i = 0; i < NV; i++) quant4(x[i], o.q, t, cols, c[i]);
+        return;
+    }
+    float m = 0.f;
+#pragma unroll
+    for (int i = 0; i < NV; i++) m = fmaxf(m, fmaxf(fmaxf(fabsf(x[i].x), fabsf(x[i].y)), fmaxf(fabsf(x[i].z), fabsf(x[i].w))));
+    m = block_max<NW>(m);
+    if (o.kind == GO_XH) {
+        int e = 0;
+        frexpf(m * (1.f / GN_HMAX), &e);
+        const float ir = ldexpf(1.f, -e);
+#pragma unroll
+        for (int i = 0; i < NV; i++) {
+            const __half2 lo = __floats2half2_rn(x[i].x * ir, x[i].y * ir), hi = __floats2half2_rn(x[i].z * ir, x[i].w * ir);
+            *(uint2 *)(o.h.h + t * cols + c[i]) = make_uint2(*(const uint32_t *)&lo, *(const uint32_t *)&hi);
+        }
+        if (threadIdx.x == 0) o.h.r[t] = ldexpf(1.f, e);
+    } else {
+        const float gs = m > 0.f ? 2688.f / m : 1.f;
+#pragma unroll
+        for (int i = 0; i < NV; i++) {
+            uint32_t sc;
+            const uint32_t q = nv4_quant4(x[i], gs, &sc);
+            *(uint16_t *)(o.f.q + t * (cols / 2) + c[i] / 2) = (uint16_t)q;
+            if ((threadIdx.x & 3) == 0) o.f.s[t * (cols / 16) + c[i] / 16] = (uint8_t)sc;
+        }
+        if (threadIdx.x == 0) o.f.r[t] = 1.f / gs;
+    }
+}
 __global__ void __launch_bounds__(GL_NT) gl_add_norm_quant_k(float *h, const float *y, int ny, int64_t ys, const float *wpost,
-                                                          const float *wnext, QX xq, float *xout, GlPf pf) {
+                                                          const float *wnext, GlOut o, float *xout, GlPf pf) {
     PDL_LAUNCH();
     gl_prefetch(pf, blockIdx.x, gridDim.x);
     const int c0 = 4 * threadIdx.x, c1 = GL_H2 + c0;
@@ -179,12 +229,79 @@ __global__ void __launch_bounds__(GL_NT) gl_add_norm_quant_k(float *h, const flo
     const float4 x0 = make_float4(v0.x * r2 * wn0.x, v0.y * r2 * wn0.y, v0.z * r2 * wn0.z, v0.w * r2 * wn0.w);
     const float4 x1 = make_float4(v1.x * r2 * wn1.x, v1.y * r2 * wn1.y, v1.z * r2 * wn1.z, v1.w * r2 * wn1.w);
     if (xout) { *(float4 *)(xout + t * GL_HID + c0) = x0; *(float4 *)(xout + t * GL_HID + c1) = x1; }
-    quant4(x0, xq, t, GL_HID, c0);
-    quant4(x1, xq, t, GL_HID, c1);
+    const float4 xs[2] = {x0, x1};
+    const int cs[2] = {c0, c1};
+    row_out<GL_NT / WARP, 2>(xs, cs, o, t, GL_HID);
 }
 extern "C" void gl_add_norm_quant(float *h, const float *y, int ny, int64_t ys, const float *wpost, const float *wnext, QX xq, float *xout,
                                   int T, GlPf pf, cudaStream_t st) {
-    launch(gl_add_norm_quant_k, dim3(T), dim3(GL_NT), st, h, y, ny, ys, wpost, wnext, xq, xout, pf);
+    GlOut o = {};
+    o.kind = GO_QX;
+    o.q = xq;
+    launch(gl_add_norm_quant_k, dim3(T), dim3(GL_NT), st, h, y, ny, ys, wpost, wnext, o, xout, pf);
+}
+extern "C" void gl_add_norm_out(float *h, const float *y, int ny, int64_t ys, const float *wpost, const float *wnext, GlOut o, int T,
+                                GlPf pf, cudaStream_t st) {
+    launch(gl_add_norm_quant_k, dim3(T), dim3(GL_NT), st, h, y, ny, ys, wpost, wnext, o, (float *)NULL, pf);
+}
+// x = rms(h) * w (eps) for the next matmul as o asks (the row kernels' float4 layout)
+__global__ void __launch_bounds__(GL_NT) gl_norm_out_k(const float *h, const float *w, float eps, GlOut o) {
+    PDL_LAUNCH();
+    const int c0 = 4 * threadIdx.x, c1 = GL_H2 + c0;
+    const float4 w0 = ld4(w + c0), w1 = ld4(w + c1);
+    PDL_WAIT();
+    const int64_t t = blockIdx.x;
+    const float4 v0 = ld4(h + t * GL_HID + c0), v1 = ld4(h + t * GL_HID + c1);
+    const float r = rsqrtf(block_sum<GL_NT / WARP>(sq4(v0) + sq4(v1)) / GL_HID + eps);
+    const float4 xs[2] = {make_float4(v0.x * r * w0.x, v0.y * r * w0.y, v0.z * r * w0.z, v0.w * r * w0.w),
+                          make_float4(v1.x * r * w1.x, v1.y * r * w1.y, v1.z * r * w1.z, v1.w * r * w1.w)};
+    const int cs[2] = {c0, c1};
+    row_out<GL_NT / WARP, 2>(xs, cs, o, t, GL_HID);
+}
+extern "C" void gl_norm_out(const float *h, const float *w, float eps, GlOut o, int T, cudaStream_t st) {
+    launch(gl_norm_out_k, dim3(T), dim3(GL_NT), st, h, w, eps, o);
+}
+// silu(gate) * up of the FFN's [gate | up] rows as NVFP4 for the down projection: the static global scale gs (the
+// checkpoint's input_scale; the prefill GEMM's epilogue uses the same), or gs <= 0: the row's dynamic one. One block
+// of 1024 threads a row (decode windows: 1..16 rows); a pass = 1024 float4s, 4 lanes a 16-value block.
+#define GL_FF4 (GL_FF / 4)
+#define GL_SWP ((GL_FF4 + 1023) / 1024)   // 5 passes
+__global__ void __launch_bounds__(1024) gl_swiglu_f4_k(const float *gu, float gs, XF4 o, GlPf pf) {
+    PDL_LAUNCH();
+    gl_prefetch(pf, blockIdx.x, gridDim.x);
+    PDL_WAIT();
+    const int64_t t = blockIdx.x;
+    const float *g = gu + t * 2 * GL_FF, *u = g + GL_FF;
+    float4 hv[GL_SWP];
+    float m = 0.f;
+#pragma unroll
+    for (int k = 0; k < GL_SWP; k++) {
+        const int i = k * 1024 + threadIdx.x;
+        if (i < GL_FF4) {
+            const float4 a = ld4(g + 4 * i), b = ld4(u + 4 * i);
+            hv[k] = make_float4(a.x / (1.f + __expf(-a.x)) * b.x, a.y / (1.f + __expf(-a.y)) * b.y, a.z / (1.f + __expf(-a.z)) * b.z,
+                                a.w / (1.f + __expf(-a.w)) * b.w);
+            m = fmaxf(m, fmaxf(fmaxf(fabsf(hv[k].x), fabsf(hv[k].y)), fmaxf(fabsf(hv[k].z), fabsf(hv[k].w))));
+        }
+    }
+    if (gs <= 0.f) {
+        m = block_max<32>(m);
+        gs = m > 0.f ? 2688.f / m : 1.f;
+    }
+#pragma unroll
+    for (int k = 0; k < GL_SWP; k++) {
+        const int i = k * 1024 + threadIdx.x;
+        if (i < GL_FF4) {   // (whole warps: GL_FF4 - 4096 = 896)
+            uint32_t sc;
+            const uint32_t q = nv4_quant4(hv[k], gs, &sc);
+            *(uint16_t *)(o.q + t * (GL_FF / 2) + 2 * i) = (uint16_t)q;
+            if ((threadIdx.x & 3) == 0) o.s[t * (GL_FF / 16) + i / 4] = (uint8_t)sc;
+        }
+    }
+    if (threadIdx.x == 0) o.r[t] = 1.f / gs;
+}
+extern "C" void gl_swiglu_f4(const float *gu, int T, float gs, XF4 o, GlPf pf, cudaStream_t st) {
+    launch(gl_swiglu_f4_k, dim3(T), dim3(1024), st, gu, gs, o, pf);
 }
 // silu(gate) * up of the FFN's [gate | up] rows, quantized for the down projection (as jade's k_quant_x(XM_SWIGLU),
 // the same arithmetic), and the down projection's prefetch
@@ -238,14 +355,15 @@ __device__ __forceinline__ void gl_rot(float &x, float &y, int p, int i) {
     x = a * cs.x - b * cs.y;
     y = a * cs.y + b * cs.x;
 }
-__global__ void __launch_bounds__(32) gl_qk_prep_k(const float *qkvg, const float *q_norm, const float *k_norm, const int *pos, int rope,
-                                                  __half *Kc, __half *Vc, int ring, __half *qh, GlPf pf) {
+__global__ void __launch_bounds__(32) gl_qk_prep_k(const float *qkvg, int64_t ys, const float *q_norm, const float *k_norm, const int *pos,
+                                                  int rope, __half *Kc, __half *Vc, int ring, __half *qh, GlPf pf) {
     PDL_LAUNCH();
     gl_prefetch(pf, blockIdx.x * gridDim.y + blockIdx.y, gridDim.x * gridDim.y);
     PDL_WAIT();
     const int t = blockIdx.x, hd = blockIdx.y, lane = threadIdx.x, p = *pos + t;
     const float *src = qkvg + (int64_t)t * GL_QKVG + (hd < GL_NH ? hd * GL_HD : GL_QD + (hd - GL_NH) * GL_HD);
     float4 v = ((const float4 *)src)[lane];
+    if (ys) v = add4(v, ((const float4 *)(src + ys))[lane]);   // a two-slice GEMV's second partial
     const float r = rsqrtf(warp_sum(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w) / GL_HD + GL_EPS);
     const float4 w = ((const float4 *)(hd < GL_NH ? q_norm : k_norm))[lane];
     v.x *= r * w.x; v.y *= r * w.y; v.z *= r * w.z; v.w *= r * w.w;
@@ -259,13 +377,14 @@ __global__ void __launch_bounds__(32) gl_qk_prep_k(const float *qkvg, const floa
     const int g = hd - GL_NH;
     const int64_t row = ((int64_t)(p % ring) * GL_NKV + g) * GL_HD;
     *(uint2 *)(Kc + row + 4 * lane) = u;
-    const float4 vv = ((const float4 *)(qkvg + (int64_t)t * GL_QKVG + GL_QD + GL_KVD + g * GL_HD))[lane];
+    float4 vv = ((const float4 *)(qkvg + (int64_t)t * GL_QKVG + GL_QD + GL_KVD + g * GL_HD))[lane];
+    if (ys) vv = add4(vv, ((const float4 *)(qkvg + ys + (int64_t)t * GL_QKVG + GL_QD + GL_KVD + g * GL_HD))[lane]);
     lo = __floats2half2_rn(vv.x, vv.y); hi = __floats2half2_rn(vv.z, vv.w);
     *(uint2 *)(Vc + row + 4 * lane) = make_uint2(*(uint32_t *)&lo, *(uint32_t *)&hi);
 }
-extern "C" void gl_qk_prep(const float *qkvg, const float *q_norm, const float *k_norm, const int *pos, int rope, void *Kc, void *Vc,
-                           int ring, void *qh, int T, GlPf pf, cudaStream_t st) {
-    launch(gl_qk_prep_k, dim3(T, GL_NH + GL_NKV), dim3(32), st, qkvg, q_norm, k_norm, pos, rope, (__half *)Kc, (__half *)Vc, ring,
+extern "C" void gl_qk_prep(const float *qkvg, int64_t ys, const float *q_norm, const float *k_norm, const int *pos, int rope, void *Kc,
+                           void *Vc, int ring, void *qh, int T, GlPf pf, cudaStream_t st) {
+    launch(gl_qk_prep_k, dim3(T, GL_NH + GL_NKV), dim3(32), st, qkvg, ys, q_norm, k_norm, pos, rope, (__half *)Kc, (__half *)Vc, ring,
            (__half *)qh, pf);
 }
 
@@ -457,6 +576,49 @@ extern "C" void gl_attention(const void *qh, const void *Kc, const void *Vc, int
     launch(gl_attn_k, dim3(nsplit, GL_NKV, (T + nw - 1) / nw), dim3(nw * WARP), st, (const __half *)qh, (const __half *)Kc,
            (const __half *)Vc, ring, pos, local, tps, part, T, pf);
     launch(gl_merge_k, dim3(T, GL_NH), dim3(GL_HD), st, (const float *)part, nsplit, T, qkvg, xq, out);
+}
+extern "C" void gl_attn_splits(const void *qh, const void *Kc, const void *Vc, int ring, const int *pos, int local, int nsplit, int tps,
+                               float *part, int T, GlPf pf, cudaStream_t st) {
+    const int nw = 8;
+    launch(gl_attn_k, dim3(nsplit, GL_NKV, (T + nw - 1) / nw), dim3(nw * WARP), st, (const __half *)qh, (const __half *)Kc,
+           (const __half *)Vc, ring, pos, local, tps, part, T, pf);
+}
+// the merge for the NVFP4 path: one block of 1024 threads a row (head h = warp, 4 dimensions a lane), the splits
+// combined as gl_merge_k does, times sigmoid(gate) (gys: the gate's second partial, 0: none), then the row as XH
+__global__ void __launch_bounds__(1024) gl_merge_h_k(const float *part, int NS, int T, const float *qkvg, int64_t gys, XH o) {
+    PDL_ENTRY();
+    const int t = blockIdx.x, h = threadIdx.x / WARP, d = 4 * (threadIdx.x % WARP);
+    const float *gp = qkvg + (int64_t)t * GL_QKVG + GL_GOFF + h * GL_HD + d;
+    float4 gate = ld4(gp);
+    if (gys) gate = add4(gate, ld4(gp + gys));
+    const float *pt = part + ((int64_t)t * GL_NH + h) * (GL_HD + 2);
+    const int64_t ss = (int64_t)T * GL_NH * (GL_HD + 2);
+    float M = -INFINITY;
+    for (int s = 0; s < NS; s++) {
+        const float2 ml = *(const float2 *)(pt + s * ss + GL_HD);
+        if (ml.y > 0.f) M = fmaxf(M, ml.x);
+    }
+    float4 num = make_float4(0.f, 0.f, 0.f, 0.f);
+    float den = 0.f;
+    for (int s = 0; s < NS; s++) {
+        const float2 ml = *(const float2 *)(pt + s * ss + GL_HD);
+        if (ml.y > 0.f) {
+            const float wgt = exp2f(ml.x - M) * ml.y;
+            const float2 a = *(const float2 *)(pt + s * ss + d), b = *(const float2 *)(pt + s * ss + d + 2);
+            num.x += wgt * a.x; num.y += wgt * a.y; num.z += wgt * b.x; num.w += wgt * b.y;
+            den += wgt;
+        }
+    }
+    const float4 v = make_float4(num.x / den / (1.f + __expf(-gate.x)), num.y / den / (1.f + __expf(-gate.y)),
+                                 num.z / den / (1.f + __expf(-gate.z)), num.w / den / (1.f + __expf(-gate.w)));
+    const int c = h * GL_HD + d;
+    GlOut go = {};
+    go.kind = GO_XH;
+    go.h = o;
+    row_out<32, 1>(&v, &c, go, t, GL_QD);
+}
+extern "C" void gl_merge_h(const float *part, int nsplit, const float *qkvg, int64_t gys, XH o, int T, cudaStream_t st) {
+    launch(gl_merge_h_k, dim3(T), dim3(1024), st, part, nsplit, T, qkvg, gys, o);
 }
 // Reference attention for A/B checks (GLIMMER_ATT_REF=1): one warp per (row, head), keys one at a time in fp32 with
 // natural-log online softmax, the same fp16 inputs. Slow; written for being obviously right.

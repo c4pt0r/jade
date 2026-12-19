@@ -68,6 +68,39 @@
 #define GD_KV (2 * GD_NKV * GL_HD)                     // 2048: [k | v] of one layer
 #define GD_NS 16          // key splits of a draft's attention
 
+// NVFP4 weights (the ModelOpt checkpoint, docs/GLIMMER.md section 13): row r of a matrix is [e2m1 codes, cols / 2
+// bytes, low nibble first | e4m3 block scales, one per 16 values, cols / 16 bytes]; a value is code x scale x g.
+// perm: the W4A16 matrices (attention projections, lm_head) hold their codes permuted inside each 32-byte (64-value)
+// chunk into the fp16 mma fragment order (gn_perm, glimmer_nv4.cu); the W4A4 ones (the FFN) are as in the checkpoint.
+typedef struct {
+    int rows, cols;
+    uint8_t *w;
+    float g;
+    int perm;
+} NW;
+#define NW_LD(c) ((int64_t)(c) / 2 + (int64_t)(c) / 16)
+// NVFP4 activation rows (the FFN's inputs): codes [rows][cols / 2], e4m3 scales [rows][cols / 16]; a row's values are
+// code x scale x r[row] (r: the inverse of the row's global scale)
+typedef struct {
+    uint8_t *q, *s;
+    float *r;
+} XF4;
+// fp16 activation rows (the W4A16 matmuls' inputs): x = h x r[row], r a power of two that keeps |h| <= 1/4
+typedef struct {
+    uint16_t *h;
+    float *r;
+} XH;
+#define GN_HMAX 0.25f
+// what a row kernel writes for the next matmul: int8 (the Q4_K path), fp16 rows or NVFP4 rows (a dynamic per-row global
+// scale 2688 / amax, the checkpoint's recipe)
+enum { GO_QX, GO_XH, GO_XF4 };
+typedef struct {
+    int kind;
+    QX q;
+    XH h;
+    XF4 f;
+} GlOut;
+
 // a byte range for the small kernels between two GEMVs to prefetch into L2 (gl_prefetch, glimmer_kernels.cu)
 typedef struct {
     const void *p;
@@ -84,12 +117,29 @@ void gl_norm_quant(const float *h, const float *w, float eps, QX xq, float *xout
 void gl_add_norm_quant(float *h, const float *y, int ny, int64_t ys, const float *wpost, const float *wnext, QX xq, float *xout, int T,
                        GlPf pf, cudaStream_t st);
 void gl_swiglu_quant(const float *gu, int T, QX xq, GlPf pf, cudaStream_t st);
+void gl_norm_out(const float *h, const float *w, float eps, GlOut o, int T, cudaStream_t st);
+void gl_add_norm_out(float *h, const float *y, int ny, int64_t ys, const float *wpost, const float *wnext, GlOut o, int T, GlPf pf,
+                     cudaStream_t st);
+void gl_swiglu_f4(const float *gu, int T, float gs, XF4 o, GlPf pf, cudaStream_t st);   // gs <= 0: dynamic per row
+void gl_merge_h(const float *part, int nsplit, const float *qkvg, int64_t gys, XH o, int T, cudaStream_t st);
 // glimmer_gemv.cu
 int gl_gemv(QW W, QX xq, int T, float *y, int64_t ldy, int64_t ys, cudaStream_t st);
-void gl_qk_prep(const float *qkvg, const float *q_norm, const float *k_norm, const int *pos, int rope, void *Kc, void *Vc, int ring,
-                void *qh, int T, GlPf pf, cudaStream_t st);
+// glimmer_nv4.cu: the NVFP4 matmuls
+int gn_gemv4(NW W, XF4 x, int T, float *y, int64_t ldy, int64_t ys, cudaStream_t st);   // decode, W4A4 (FFN)
+int gn_gemvh(NW W, XH x, int T, float *y, int64_t ldy, int64_t ys, cudaStream_t st);    // decode, W4A16
+void gn_gemm4(NW W, XF4 x, int T, float *y, int64_t ldy, cudaStream_t st);              // prefill, W4A4 -> fp32
+void gn_gemm4_swiglu(NW W, XF4 x, int T, float gs, XF4 out, cudaStream_t st);           // prefill gate/up -> NVFP4
+void gn_gemmh(NW W, XH x, int T, float *y, int64_t ldy, cudaStream_t st);               // prefill, W4A16 -> fp32
+void gn_perm(uint8_t *w, int64_t rows, int cols, cudaStream_t st);
+void gn_embed(NW E, const int *tokens, const int *pos, float *h, int T, int norm, cudaStream_t st);
+void gn_rows_h(const float *x, int64_t ldx, int cols, XH out, int T, cudaStream_t st);
+void gn_add_parts(float *y, int64_t n, const float *p2, cudaStream_t st);
+void gl_qk_prep(const float *qkvg, int64_t ys, const float *q_norm, const float *k_norm, const int *pos, int rope, void *Kc, void *Vc,
+                int ring, void *qh, int T, GlPf pf, cudaStream_t st);
 void gl_attention(const void *qh, const void *Kc, const void *Vc, int ring, const int *pos, int local, int nsplit, int tps, float *part,
                   const float *qkvg, QX xq, float *out, int T, GlPf pf, cudaStream_t st);
+void gl_attn_splits(const void *qh, const void *Kc, const void *Vc, int ring, const int *pos, int local, int nsplit, int tps, float *part,
+                    int T, GlPf pf, cudaStream_t st);   // gl_attention without the merge
 void gl_attention_ref(const void *qh, const void *Kc, const void *Vc, int ring, const int *pos, int local, float *part,
                       const float *qkvg, QX xq, float *out, int T, cudaStream_t st);
 void gl_softcap(float *logits, int64_t n, cudaStream_t st);
@@ -115,7 +165,9 @@ void gd_select(const float *unary, const int *cand, const float *hid, const void
 
 typedef struct {
     int local;                   // sliding-window layer (RoPE, ring cache) or global (NoPE, full cache)
-    QW wqkvg, wo, wgu, wdown;    // wqkvg = [q; k; v; gate], wgu = [gate; up]
+    QW wqkvg, wo, wgu, wdown;    // wqkvg = [q; k; v; gate], wgu = [gate; up] (the Q4_K GGUF)
+    NW nqkvg, no, ngu, ndown;    // the same from the NVFP4 checkpoint (GModel.nv)
+    float gs_down;               // NVFP4: the down projection's static input global scale (1 / input_scale)
     float *attn_norm, *post_attn_norm, *ffn_norm, *post_ffn_norm, *q_norm, *k_norm;
     uint16_t *K, *V;             // fp16 caches [ring][2 kv heads][128], position p at slot p % ring
     int ring;                    // slots: max_ctx (global) or GL_WIN + chunk (local, see glimmer.c)
@@ -141,8 +193,12 @@ typedef struct {
 typedef struct {
     GGUF g;
     GLayer L[GL_NL];
-    const uint8_t *embed;        // token_embd, Q4_K rows on the device
+    const uint8_t *embed;        // token_embd, Q4_K rows on the device (NVFP4: nembed)
     QW lm_head;
+    int nv;                      // the weights come from the NVFP4 checkpoint (nqkvg .., nembed, nlm_head)
+    NW nembed, nlm_head;
+    XF4 x4, h4;                  // NVFP4: the FFN input rows; the down projection's input rows
+    XH xh;                       // NVFP4: the attention projections' / lm_head's input rows
     float *out_norm;
     int max_ctx, chunk;
     // decode window buffers (T <= MAXT) and prefill chunk buffers share these, sized for max(chunk, MAXT) rows

@@ -218,7 +218,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i + 1 < argc; i++)
         if (!strcmp(argv[i], "--model")) {
             if (glimmer_gguf(argv[i + 1])) return glimmer_main(argc, argv);
-            fprintf(stderr, "%s: not a GGUF of a supported architecture (muse-glimmer)\n", argv[i + 1]);
+            fprintf(stderr, "%s: not a GGUF (or checkpoint directory) of a supported architecture (muse-glimmer)\n", argv[i + 1]);
             return 1;
         }
     const char *dir_arg = NULL;
