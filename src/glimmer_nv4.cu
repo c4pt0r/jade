@@ -653,11 +653,20 @@ __device__ __forceinline__ float e2m1_f(uint32_t n) {
     const float v[8] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
     return (n & 8) ? -v[n & 7] : v[n & 7];
 }
-__global__ void __launch_bounds__(256) gn_embed_k(NW E, const int *tokens, const int *pos, float *h, int norm) {
+__global__ void __launch_bounds__(256) gn_embed_k(NW E, const int *tokens, const int *pos, float *h, int norm, const int *img_map,
+                                                  const uint16_t *img_rows) {
     asm volatile("griddepcontrol.launch_dependents;");
     asm volatile("griddepcontrol.wait;" ::: "memory");
     __shared__ float red[8];
     const int t = blockIdx.x, tok = tokens[(pos ? *pos : 0) + t];
+    if (img_map && pos) {   // image input: the vision encoder's row (already normed, as the checkpoint's embedding scatter)
+        const int ir = img_map[*pos + t];
+        if (ir >= 0) {
+            for (int c = threadIdx.x; c < GL_HID; c += 256)
+                h[(int64_t)t * GL_HID + c] = __uint_as_float((uint32_t)img_rows[(int64_t)ir * GL_HID + c] << 16);
+            return;
+        }
+    }
     const uint8_t *row = E.w + (int64_t)tok * NW_LD(E.cols);
     float v[GL_HID / 256], ss = 0.f;
 #pragma unroll
@@ -680,8 +689,9 @@ __global__ void __launch_bounds__(256) gn_embed_k(NW E, const int *tokens, const
     for (int i = 0; i < GL_HID / 256; i++) h[(int64_t)t * GL_HID + i * 256 + threadIdx.x] = v[i] * r;
 }
 // rows of the token table (pos: tokens[*pos + t]; NULL: tokens[t]), with the weightless RMSNorm if norm
-extern "C" void gn_embed(NW E, const int *tokens, const int *pos, float *h, int T, int norm, cudaStream_t st) {
-    launch_smem(gn_embed_k, dim3(T), dim3(256), 0, st, E, tokens, pos, h, norm);
+extern "C" void gn_embed(NW E, const int *tokens, const int *pos, float *h, int T, int norm, const int *img_map, const uint16_t *img_rows,
+                         cudaStream_t st) {
+    launch_smem(gn_embed_k, dim3(T), dim3(256), 0, st, E, tokens, pos, h, norm, img_map, img_rows);
 }
 // fp32 rows (cols wide) -> XH: one block per row
 __global__ void __launch_bounds__(256) gn_rows_h_k(const float *x, int64_t ldx, int cols, XH o) {

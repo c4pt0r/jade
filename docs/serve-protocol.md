@@ -88,7 +88,10 @@ one. How the ids split into `T` lines (passes) is part of that: it depends only 
 `jade --model FILE.gguf [--draft DFLASH.gguf] --serve` speaks the same protocol for Muse Glimmer 1.5
 ([GLIMMER.md](GLIMMER.md), section 9), with these differences:
 - The engine always stops at 200001 `<|end_of_text|>` and 200008 `<|eot|>` (the end of the assistant's turn).
-- `img=` is refused (`reason=error`): no image input yet.
+- `img=` (the NVFP4 checkpoint only): a file `"MGIMG1\0\0"`, u32 images, u32 6656, u32 rows per image, then the rows
+  (bf16, image after image). Image k's rows replace the embeddings of the k-th run of `<|patch|>` (200092) ids, which
+  must have that many ids (else `reason=error`). Positions stay plain (no M-RoPE), and no checkpoint covers an image
+  position. docs/GLIMMER.md section 15.
 - Checkpoints hold no recurrent state (the model has none), only copies of the sliding-window layers' and the
   drafter's K/V of the 2048 positions below them; the reuse rules (tokens still in the cache, same prefill cuts,
   `ck=` prefixes, the post-reply checkpoint) are the same. `GLIMMER_NOPOSTCK=1` turns the post-reply one off.

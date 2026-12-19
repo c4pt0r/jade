@@ -32,6 +32,8 @@ from config import env
 
 REF = Path(env("GLIMMER_REF", Path(__file__).resolve().parents[1] / "ref" / "glimmer"))
 EOS_ID, EOT_ID, EOM_ID, START_ID, MESSAGE_ID = 200001, 200008, 200007, 200022, 200023
+PATCH_ID, IMAGE_START_ID, IMAGE_END_ID = 200092, 200080, 200081   # <|patch|>, <|image_start|>, <|image_end|>
+IMAGE_TYPES = ("image_url", "input_image", "image")
 BOS = "<|begin_of_text|>"
 EFFORTS = ("low", "medium", "high", "xhigh")
 EFFORT_ALIASES = {"off": "low", "none": "low", "minimal": "low", "max": "xhigh"}
@@ -71,8 +73,19 @@ def _arguments(args) -> dict:
     return v
 
 
-def to_messages(req: dict) -> tuple[list[dict], list[dict] | None]:
-    """OpenAI chat messages and tools as the template reads them."""
+def image_url(part: dict) -> str:
+    """The URL of an image part (image_url: {"url": ...} or a string; input_image / image: the same or "image_url")."""
+    u = part.get("image_url", part.get("image", part.get("url")))
+    if isinstance(u, dict):
+        u = u.get("url")
+    if not isinstance(u, str) or not u:
+        raise ValueError("an image part without a URL (image_url.url: a data: URL or an http(s) URL)")
+    return u
+
+
+def to_messages(req: dict, images: bool = False) -> tuple[list[dict], list[dict] | None]:
+    """OpenAI chat messages and tools as the template reads them (image parts only with images: the vision encoder
+    is loaded; the template writes <|patch|> for each)."""
     msgs = req.get("messages")
     if not isinstance(msgs, list) or not msgs:
         raise ValueError("messages: at least one message is required")
@@ -84,8 +97,11 @@ def to_messages(req: dict) -> tuple[list[dict], list[dict] | None]:
         c = m.get("content")
         if isinstance(c, list):
             for part in c:
-                if isinstance(part, dict) and part.get("type") in ("image_url", "input_image", "image", "video_url", "video"):
-                    raise ValueError("image and video input are not supported by this server for Muse Glimmer yet")
+                t = part.get("type") if isinstance(part, dict) else None
+                if t in ("video_url", "video", "input_video"):
+                    raise ValueError("video input is not supported by this server for Muse Glimmer")
+                if t in IMAGE_TYPES and not images:
+                    raise ValueError("image input is off (start the server with JADE_VISION=1)")
         if m["role"] == "assistant" and m.get("tool_calls"):
             calls = []
             for tc in m["tool_calls"]:
@@ -143,8 +159,24 @@ class GlimmerPrompts:
 
     def build(self, req: dict, max_ctx: int, vision=None) -> chat.Prompt:
         chat.check_unsupported(req)
-        messages, tools = to_messages(req)
+        messages, tools = to_messages(req, images=vision is not None)
         ids, head = self.encode(messages, tools, effort_of(req))
+        pics = []
+        if vision is not None:   # each image's <|patch|> becomes <|image_start|>, one <|patch|> per encoder row, <|image_end|>
+            import vision as qv  # (its fetch: data: and http(s) URLs)
+            urls = [image_url(p) for m in messages if isinstance(m.get("content"), list)
+                    for p in m["content"] if isinstance(p, dict) and p.get("type") in IMAGE_TYPES]
+            pics = [vision.picture(qv.fetch(u)) for u in urls]
+            if pics:
+                n = [vision.rows(p).shape[0] for p in pics]
+                at = [i for i, t in enumerate(ids) if t == PATCH_ID]
+                if len(at) != len(pics):
+                    raise ValueError(f"the prompt has {len(at)} image placeholders for {len(pics)} images")
+                out, prev = [], 0
+                for i, k in zip(at, n):
+                    out += ids[prev:i] + [IMAGE_START_ID] + [PATCH_ID] * k + [IMAGE_END_ID]
+                    prev = i + 1
+                ids = out + ids[prev:]
         room = max_ctx - chat.CTX_SLACK - len(ids)
         if room < 1:
             raise ValueError(f"request exceeds the context window: the prompt ({len(ids)} tokens) leaves no room "
@@ -152,7 +184,7 @@ class GlimmerPrompts:
         asked = chat.max_tokens_of(req)
         return chat.Prompt(ids=ids, thinking=True, tools=tools, force=None, forced_now=False,
                            max_new=min(asked, room) if asked else room, stops=qt.stop_strings(req),
-                           sampling=chat.sampling_of(req, self.defaults), shared=self.shared(ids, head))
+                           sampling=chat.sampling_of(req, self.defaults), shared=self.shared(ids, head), images=pics)
 
     def parser(self, prompt: chat.Prompt) -> "GlimmerParser":
         return GlimmerParser(prompt.tools)

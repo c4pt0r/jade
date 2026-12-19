@@ -108,6 +108,50 @@ static void gs_copy(GModel *m, GSlot *s, int save) {
     }
 }
 
+// Image input (img=FILE, docs/GLIMMER.md section 16): the server's vision encoder wrote one bf16 row of the text
+// width per <|patch|> id, image after image ("MGIMG1\0\0", u32 images, u32 6656, u32 rows per image, the rows). Image
+// k's rows go to the k-th run of <|patch|> ids through img_map (the embedding reads a mapped position's row instead of
+// its token's). Returns the first image position, or -1 if the file does not match the prompt.
+static int gs_images(GModel *m, const char *path, const int *prompt, int np) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    char magic[8];
+    uint32_t hd[2];
+    int ok = fread(magic, 1, 8, f) == 8 && !memcmp(magic, "MGIMG1\0\0", 8) && fread(hd, 4, 2, f) == 2 && hd[1] == GL_HID && hd[0] > 0 &&
+             hd[0] < 4096;
+    uint32_t *rows = ok ? malloc(hd[0] * 4) : NULL;
+    ok = ok && fread(rows, 4, hd[0], f) == hd[0];
+    int *map = malloc((size_t)np * 4), first = -1;
+    int64_t total = 0;
+    uint32_t k = 0;
+    for (int p = 0; ok && p < np; p++) {
+        map[p] = -1;
+        if (prompt[p] != GL_PATCH) continue;
+        int e = p;
+        while (e < np && prompt[e] == GL_PATCH) e++;
+        if (k >= hd[0] || (uint32_t)(e - p) != rows[k]) { ok = 0; break; }
+        if (first < 0) first = p;
+        for (int q = p; q < e; q++) map[q] = (int)(total + q - p);
+        total += rows[k++];
+        p = e - 1;
+    }
+    ok = ok && k == hd[0];
+    if (ok && total > m->img_cap) {
+        if (m->img_rows) cudaFree(m->img_rows);
+        CK(cudaMalloc((void **)&m->img_rows, (size_t)total * GL_HID * 2));
+        m->img_cap = (int)total;
+    }
+    uint16_t *buf = ok ? malloc((size_t)total * GL_HID * 2) : NULL;
+    ok = ok && fread(buf, 2, (size_t)total * GL_HID, f) == (size_t)total * GL_HID;
+    fclose(f);
+    if (ok) {
+        CK(cudaMemcpy(m->img_rows, buf, (size_t)total * GL_HID * 2, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(m->img_map, map, (size_t)np * 4, cudaMemcpyHostToDevice));
+    }
+    free(rows); free(map); free(buf);
+    return ok ? first : -1;
+}
+
 void glimmer_serve(GModel *m) {
     int nlocal = 0;
     for (int l = 0; l < GL_NL; l++) nlocal += m->L[l].local;
@@ -154,18 +198,23 @@ void glimmer_serve(GModel *m) {
         stop_ids[nstop++] = GL_EOS;
         stop_ids[nstop++] = GL_EOT;
         int nck = gs_ids(gs_val(line, "ck"), ck, GS_CK);
-        const int has_img = gs_val(line, "img") != NULL;
+        char img_path[1024] = {0};
+        if ((v = gs_val(line, "img"))) sscanf(v, "%1023s", img_path);
         free(line);
-        if (np == 0 || np + MAXT >= m->max_ctx || has_img) {
-            if (has_img) fprintf(stderr, "request %lu: image input is not supported for Muse Glimmer\n", id);
-            printf("E id=%lu reason=%s reused=0 prompt=%d prefill_ms=0 gen=0 gen_ms=0\n", id, np && !has_img ? "context" : "error", np);
+        int lim = np;   // checkpoints may cover positions below lim only: an image's rows are not in its token ids
+        if (img_path[0] && np && np + MAXT < m->max_ctx) {
+            lim = m->nv ? gs_images(m, img_path, prompt, np) : -1;
+            if (lim < 0) fprintf(stderr, "request %lu: image rows that do not match the prompt (or a Q4_K model)\n", id);
+        }
+        if (np == 0 || np + MAXT >= m->max_ctx || lim < 0) {
+            printf("E id=%lu reason=%s reused=0 prompt=%d prefill_ms=0 gen=0 gen_ms=0\n", id, np && lim >= 0 ? "context" : "error", np);
             fflush(stdout);
             continue;
         }
         double t0 = now();
         int use = -1, reuse = 0;   // the longest slot that is a proper prefix of the prompt and that the cache still holds
         for (int k = 0; k < GS_SLOTS + GS_PREFIX; k++)
-            if (slot[k].n > reuse && slot[k].n < np && slot[k].n <= kv_n && !memcmp(slot[k].tok, prompt, (size_t)slot[k].n * 4) &&
+            if (slot[k].n > reuse && slot[k].n < np && slot[k].n <= lim && slot[k].n <= kv_n && !memcmp(slot[k].tok, prompt, (size_t)slot[k].n * 4) &&
                 !memcmp(slot[k].tok, kv, (size_t)slot[k].n * 4) && kv_at[slot[k].n] == slot[k].at) {
                 use = k;
                 reuse = slot[k].n;
@@ -182,7 +231,7 @@ void glimmer_serve(GModel *m) {
         int at = reuse;
         for (int j = 0; j < nck; j++) {
             const int c = ck[j];
-            if (c <= at || c >= np) continue;
+            if (c <= at || c >= np || c > lim) continue;
             gl_prefill_run(m, at, c);
             at = c;
             kv_at[c] = chain = gs_chain(chain, c);
@@ -204,11 +253,16 @@ void glimmer_serve(GModel *m) {
             dst = 0;
             for (int k = 1; k < GS_SLOTS; k++) if (slot[k].used < slot[dst].used) dst = k;
         }
-        slot[dst].n = np;
-        slot[dst].at = chain;
-        gs_copy(m, &slot[dst], 1);
-        memcpy(slot[dst].tok, prompt, (size_t)np * 4);
-        slot[dst].used = ++clock_;
+        if (lim < np) {   // images: their positions map back to token rows, and no checkpoint holds them
+            CK(cudaMemsetAsync(m->img_map, 0xFF, (size_t)np * 4, m->st));
+            dst = -1;
+        } else {
+            slot[dst].n = np;
+            slot[dst].at = chain;
+            gs_copy(m, &slot[dst], 1);
+            memcpy(slot[dst].tok, prompt, (size_t)np * 4);
+            slot[dst].used = ++clock_;
+        }
         memcpy(kv, prompt, (size_t)np * 4);
         kv_n = np;
         CK(cudaStreamSynchronize(m->st));
@@ -268,7 +322,7 @@ void glimmer_serve(GModel *m) {
         double t2 = now();
         // the post-reply checkpoint: prompt + reply as far as the cache holds it, in another conversation slot (the
         // prompt's own stays for a turn that drops the reasoning or regenerates); its rows come from verify windows
-        if (kv_n > np && !getenv("GLIMMER_NOPOSTCK")) {
+        if (kv_n > np && lim == np && !getenv("GLIMMER_NOPOSTCK")) {
             kv_at[kv_n] = chain = gs_chain(chain, -kv_n);
             int post = -1;
             for (int k = 0; k < GS_SLOTS; k++)

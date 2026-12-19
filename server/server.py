@@ -244,8 +244,6 @@ class Service:
         self.engine = engine
         if FAMILY == "glimmer":
             import glimmer_chat
-            if vision:
-                raise SystemExit("image input is not supported for Muse Glimmer yet (JADE_VISION=0)")
             self.tok = chat.Tokenizer(glimmer_chat.REF / "tokenizer.json")
             self.prompts = glimmer_chat.GlimmerPrompts(self.tok)
         else:
@@ -254,7 +252,11 @@ class Service:
         self.marks = self.prompts.marks()
         self.started = time.time()
         self.vision = None                  # image input (JADE_VISION=1): the vision tower, on its own GPU
-        if vision:
+        if vision and FAMILY == "glimmer":   # the checkpoint's perception encoder (glimmer_vision.py)
+            import glimmer_vision
+            self.vision = glimmer_vision.GlimmerVision(env("GLIMMER_VISION_WEIGHTS", os.path.expanduser("~/glimmer/models/Muse-Glimmer-1.5-30B")))
+            log(f"image input on: Muse Glimmer vision encoder on {self.vision.device}")
+        elif vision:
             import vision as vision_mod     # torch is imported only with image input on
             self.vision = vision_mod.Vision(str(chat.REF))
             log(f"image input on: vision tower on {self.vision.tower.device}")

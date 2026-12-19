@@ -7,7 +7,7 @@ the best of the three on `~/glimmer/bench/glimmer_bench.py`).
 - Phase 1: a correct forward with a batched prefill, validated against a fp32 reference and llama.cpp (sections 1-6).
 - Phase 2: serving, the DFlash-2 drafter and verify windows that cost little more than one row (sections 7-9). The
   decode targets are beaten through the server: **273 / 181 / 414 tok/s** (section 10).
-- Phase 3: the NVFP4 checkpoint, FP4 / fp16 tensor-core prefill, long context (sections 3, 11-15). Every target is
+- Phase 3: the NVFP4 checkpoint, FP4 / fp16 tensor-core prefill, long context, image input (sections 3, 11-16). Every target is
   beaten through the server: decode **257 / 186 / 450 tok/s**, TTFT **343 ms / 1.48 s / 7.48 s** (section 14); 1M
   tokens fit and a needle is found at 128K-1M (section 13).
 
@@ -58,7 +58,8 @@ bit-identical to the build before the Glimmer path, plain and speculative).
 | `src/glimmer_pfattn.cu` | the prefill attention (section 12) |
 | `src/glimmer_draft.c` | the DFlash-2 drafter: load, context K/V, the draft graph (section 8) |
 | `src/glimmer_serve.c` | `--serve`: protocol v1, prefix checkpoints (section 9) |
-| `server/glimmer_chat.py` | the OpenAI server's Glimmer chat format: template, tokenizer, channels, ATEM tool calls (section 9) |
+| `server/glimmer_chat.py` | the OpenAI server's Glimmer chat format: template, tokenizer, channels, ATEM tool calls (section 9), image parts (section 15) |
+| `server/glimmer_vision.py` | the vision encoder for image input (section 15) |
 | `tools/glimmer_bench_ids.py` | the bench's 12 decode prompts rendered to `.ids` for `--spec` runs |
 | `tools/glimmer_compare.py` | a run against the fp32 references (norms, residuals, logits, top-1, KL), optionally next to another engine |
 | `tools/glimmer_llama_logits.cpp` | llama.cpp's logits for the same token ids, for that comparison |
@@ -522,10 +523,33 @@ Quality checks:
   the fix, the 2nd-largest order per customer in SQL);
 - Qwen4 unchanged: logits and ids bit-identical to the production binary, plain and speculative.
 
-## 15. Known gaps
+## 15. Image input (phase 3)
 
-- **No image or video input** (the mmproj GGUF / the checkpoint's vision tower are not loaded); the server refuses image
-  parts.
+`JADE_VISION=1` with `JADE_FAMILY=glimmer` loads the checkpoint's perception encoder into the server
+(`server/glimmer_vision.py`), on the second GPU (`JADE_VISION_DEVICE`, cuda:1 = the 3090), from the BF16 checkpoint's
+weights (`JADE_GLIMMER_VISION_WEIGHTS`). The modules are transformers' own (`MuseGlimmerVisionModel`: a 50-layer
+ViT-G/14 of width 1536 with windowed and full attention and 2-D RoPE; the adapter; the projection to 6656; the
+weightless RMSNorm), so transformers >= 5.27 must be importable (`JADE_GLIMMER_TRANSFORMERS`: a directory put first on
+sys.path). Preprocessing is `MuseGlimmerImageProcessor`'s without torchvision: RGB, the aspect-preserving resize to
+whole 28-pixel cells under the 4096-row cap (Pillow's LANCZOS), mean = std = 0.5, 14-pixel patches.
+
+- The chat template writes `<|patch|>` for an image part; the server expands it to `<|image_start|>`, one `<|patch|>`
+  per encoder row, `<|image_end|>` (the checkpoint's processor) and writes the rows (bf16) into an `img=` file
+  (serve protocol: `MGIMG1`). The engine maps the k-th run of `<|patch|>` ids to image k's rows: the embedding kernel
+  reads a mapped position's row instead of its token's (the HF model scatters the encoder's rows over the embeddings
+  the same way). Checkpoints never cover an image position (the ids say nothing of the image): a prompt with images
+  reuses at most the prefix before its first one.
+- Accuracy: in fp32 (the default) the rows match transformers' fp32 forward (cosine >= 0.99999, relative L2 1.7e-3);
+  in bf16 some rows drift (cosine down to 0.35), TF32 to 0.965 (`JADE_VISION_DTYPE`). Time on the 3090: 0.36 s for a
+  640 x 420 image (345 rows), 6.4 s at the 4096-row cap (bf16: 0.13 / 1.6 s).
+- Checked through the server: shapes, colors and text of a drawn image; a landscape photo (Mount Fuji at dusk, its
+  reflection); the jade README poster read back in full (title, every number of its charts).
+
+Video input is refused (the template's `<|video|>`, frame sampling and the video tokens are not implemented).
+
+## 16. Known gaps
+
+- **Video input**, and images through the Q4_K GGUF (the mmproj GGUF is not loaded).
 - **Prefill**: the W4A4 GEMM is bound by L2 traffic (1240-1340 TOPS of 1970); TMA multicast across a cluster, the usual
   fix, deadlocks here. The W4A16 GEMM runs at ~70% of the fp16-accumulating peak (dequantization and the fp32 folds).
   The norms (~7%) could be fused into the GEMMs' consumers. The global layers' attention dominates past 64K (the

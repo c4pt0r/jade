@@ -36,6 +36,7 @@
 #define GL_BOS 200000
 #define GL_EOS 200001     // <|end_of_text|>
 #define GL_EOT 200008     // <|eot|>
+#define GL_PATCH 200092   // <|patch|>: one image row (glimmer_serve.c, image input)
 #define GL_EPS 1e-5f
 #define GL_POST_EPS 1e-8f
 #define GL_LOGIT_MUL 0.19611613513818404f
@@ -145,7 +146,8 @@ void gn_gemm4(NW W, XF4 x, int T, float *y, int64_t ldy, cudaStream_t st);      
 void gn_gemm4_swiglu(NW W, XF4 x, int T, float gs, XF4 out, cudaStream_t st);           // prefill gate/up -> NVFP4
 void gn_gemmh(NW W, XH x, int T, float *y, int64_t ldy, cudaStream_t st);               // prefill, W4A16 -> fp32
 void gn_perm(uint8_t *w, int64_t rows, int cols, cudaStream_t st);
-void gn_embed(NW E, const int *tokens, const int *pos, float *h, int T, int norm, cudaStream_t st);
+void gn_embed(NW E, const int *tokens, const int *pos, float *h, int T, int norm, const int *img_map, const uint16_t *img_rows,
+              cudaStream_t st);
 void gn_rows_h(const float *x, int64_t ldx, int cols, XH out, int T, cudaStream_t st);
 void gn_add_parts(float *y, int64_t n, const float *p2, cudaStream_t st);
 void gl_rows_f16(const float *x, int64_t n, uint16_t *out, cudaStream_t st);
@@ -229,6 +231,9 @@ typedef struct {
     QX xq, hq;                   // int8 activations: the matmul input; the SwiGLU output (prefill)
     int *tokens, *pos, *out_tok;
     unsigned *pa_cnt;            // gl_pf_attention's work counter
+    int *img_map;                // [max_ctx]: the image row a position's embedding comes from (-1: its token's), image input
+    uint16_t *img_rows;          // the request's image rows, bf16 [rows][GL_HID] (glimmer_serve.c)
+    int img_cap;                 // rows img_rows holds
     Plan *plan[MAXT + 1];        // identity plans for the dense GEMVs
     int host_pos;
     SampleP *samp;               // device: the running request's sampling (k_sample)

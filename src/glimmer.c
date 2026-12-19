@@ -155,6 +155,10 @@ static void gl_buffers(GModel *m) {
     m->pos = dalloc(4);
     m->pos_tmp = dalloc(4);
     m->pa_cnt = dalloc(4);
+    if (m->nv) {   // image input: no position takes an image row until a request says so
+        m->img_map = dalloc((size_t)m->max_ctx * 4);
+        CK(cudaMemset(m->img_map, 0xFF, (size_t)m->max_ctx * 4));
+    }
     m->samp = dalloc(sizeof(SampleP));   // zero: greedy
     m->tap_r0 = 1 << 30;
     m->att_ns = gl_att_ns_max(m);
@@ -546,7 +550,7 @@ static void gl_forward_nv(GModel *m, int T, int pf) {
     of.x = m->xf;
     const GlOut oa = pf ? oh : of;   // the attention projections' input: scaled fp16 rows (prefill GEMM) or unscaled (decode GEMV)
     const int64_t qys = pf ? 0 : (int64_t)MAXT * GL_QKVG, yys = (int64_t)MAXT * GL_HID;
-    GP("embed+norm", gn_embed(m->nembed, m->tokens, m->pos, m->h, T, 1, st));
+    GP("embed+norm", gn_embed(m->nembed, m->tokens, m->pos, m->h, T, 1, m->img_map, m->img_rows, st));
     after_layer(m, 0, T);
     GP("embed+norm", gl_norm_out(m->h, m->L[0].attn_norm, GL_EPS, oa, T, st));
     for (int l = 0; l < GL_NL; l++) {

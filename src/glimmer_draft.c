@@ -225,7 +225,7 @@ static void gd_block(GModel *m) {
     const int B = GD_BLOCK;
     const int64_t ys = (int64_t)MAXT * GL_HID;
     GemvOpt ep = {1};
-    if (m->nv) DP("embed", gn_embed(m->nembed, d->ids, NULL, d->x0, B, 0, st));
+    if (m->nv) DP("embed", gn_embed(m->nembed, d->ids, NULL, d->x0, B, 0, NULL, NULL, st));
     else DP("embed", gd_embed(m->embed, d->ids, d->x0, B, st));
     DP("norm", gd_rms(d->x0, 1, 0, d->res, d->in_norm[0], d->h, d->xq, B, st));
     for (int i = 0; i < GD_L; i++) {
