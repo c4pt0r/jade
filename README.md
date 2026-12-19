@@ -1,8 +1,9 @@
 # jade
 
-<p align="center"><img src="docs/img/poster.png" alt="jade: decode 664 tok/s on reasoning replies, 1,209 on edits, 540 on chat, on one RTX 5090" width="540"></p>
-
-<p align="center"><sub>(The poster shows Qwen4-35B-A3B.)</sub></p>
+<p align="center">
+<img src="docs/img/poster.png" alt="jade on one RTX 5090: Qwen4-35B-A3B decode 664 tok/s on reasoning replies, 1,209 on edits; Muse Glimmer 1.5 30B 257 tok/s reasoning, 450 on edits" width="420">
+<img src="docs/img/poster-glimmer.png" alt="jade with Muse Glimmer 1.5 30B on one RTX 5090: 257 tok/s reasoning decode, 348 ms to the first token of a 4K prompt" width="420">
+</p>
 
 jade runs a model **on a single NVIDIA RTX 5090** behind an OpenAI-compatible API: **Qwen4-35B-A3B** (the default) or
 **Muse Glimmer 1.5 30B**, chosen at setup. It is tuned for one user at a time, such as a coding agent working through
