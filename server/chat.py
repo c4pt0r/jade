@@ -82,15 +82,19 @@ class Tokenizer:
 
     def encode_segments(self, segs) -> list[int]:
         """Each segment tokenized on its own: control-token text is a token only where the segment allows it."""
-        segs = [s for s in segs if s.text]
-        special = [k for k, s in enumerate(segs) if s.allow_special]
-        data = [k for k, s in enumerate(segs) if not s.allow_special]
+        return [t for ids in self.encode_each(segs) for t in ids]
+
+    def encode_each(self, segs) -> list[list[int]]:
+        """The ids of each segment, tokenized on its own (an empty segment has none)."""
+        segs = list(segs)
+        special = [k for k, s in enumerate(segs) if s.text and s.allow_special]
+        data = [k for k, s in enumerate(segs) if s.text and not s.allow_special]
         out: list[list[int]] = [[]] * len(segs)
         for tok, idx in ((self.tok, special), (self.plain, data)):
             if idx:
                 for k, enc in zip(idx, tok.encode_batch([segs[k].text for k in idx], add_special_tokens=False)):
                     out[k] = enc.ids
-        return [t for ids in out for t in ids]
+        return out
 
     def token_bytes(self, t: int) -> bytes:
         return self.bytes[t] if 0 <= t < len(self.bytes) else b""
@@ -240,7 +244,8 @@ class ChatPrompts:
             why = "its text differs from the template's"
         if segs is not None and "".join(s.text for s in segs) == text:
             k = next((i for i, s in enumerate(segs) if not s.tag.startswith(("sys/", "tools/"))), len(segs))
-            return self.tok.encode_segments(segs), len(self.tok.encode_segments(segs[:k]))   # segments encode alone
+            each = self.tok.encode_each(segs)                                   # segments encode alone
+            return [t for ids in each for t in ids], sum(len(ids) for ids in each[:k])
         print(f"[server] warning: prompt tokenized whole: {why}", file=sys.stderr, flush=True)
         return self.tok.encode(*self.render_flat(messages, tools, kwargs)), 0
 
