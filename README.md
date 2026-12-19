@@ -238,6 +238,10 @@ image input, for a locally fine-tuned draft model (`QWEN4_DF_WEIGHTS=ft`, if you
 Glimmer instead (`--model glimmer` fills those in). jade needs the whole 5090: list any other service that uses the
 GPU in the unit's `Conflicts=` line.
 
+To keep both models installed and switch between them, [deploy/jade-glimmer.service](deploy/jade-glimmer.service) is
+a second unit for Glimmer on port 8089 (its header says how to install it): `sudo systemctl start jade-glimmer` stops
+the Qwen4 unit and serves Glimmer, `sudo systemctl start jade` switches back.
+
 ## Performance
 
 Measured on one machine (RTX 5090, driver 580, CUDA 13.4) with the published draft model: generation speed on
@@ -425,7 +429,7 @@ measurements in [docs/BENCHMARKING.md](docs/BENCHMARKING.md).
                   validated against
     data/         small data files download.sh installs (draft vocabulary lists)
     ref/          the checkpoint's HF config, tokenizer and chat template; samples/: example server responses
-    deploy/       jade.service (template), Grafana dashboard, scrape config
+    deploy/       jade.service and jade-glimmer.service (templates), Grafana dashboard, scrape config
     docs/         design, architecture, settings, benchmarking, development rules, protocols; GLIMMER.md
 
 **Build and test**

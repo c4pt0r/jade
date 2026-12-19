@@ -1,0 +1,28 @@
+[Unit]
+# Template: Muse Glimmer 1.5 30B as a second unit beside jade.service (Qwen4), so either model can be switched on
+# without editing a unit: `sudo systemctl start jade-glimmer` stops jade.service, and `start jade` the reverse.
+# Set it up with `./setup.sh --model glimmer` (add --vision for image input), then install with
+#   sed -e "s|@USER@|$USER|g" -e "s|@HOME@|$HOME|g" deploy/jade-glimmer.service | sudo tee /etc/systemd/system/jade-glimmer.service
+#   printf '[Unit]\nConflicts=jade-glimmer.service\n' | sudo tee /etc/systemd/system/jade.service.d/conflicts-glimmer.conf
+#   sudo systemctl daemon-reload
+# It is not enabled at boot; `sudo systemctl enable jade-glimmer` (and `disable jade`) makes Glimmer the default.
+Description=jade: Muse Glimmer 1.5 30B (NVFP4 + DFlash-2) OpenAI-compatible server on the RTX 5090, :8089
+After=network.target
+Conflicts=jade.service
+[Service]
+User=@USER@
+WorkingDirectory=@HOME@/jade/server
+# Its own port, so clients can name both models. One GPU (the RTX 5090 as device 0), text only.
+Environment=CUDA_VISIBLE_DEVICES=0 JADE_PORT=8089 JADE_FAMILY=glimmer JADE_MODEL_ID=Muse-Glimmer-1.5-30B
+# Optional image input (docs/VISION.md): with a second GPU,
+#   Environment=CUDA_VISIBLE_DEVICES=0,1 JADE_VISION=1 JADE_VISION_DEVICE=cuda:1
+# and set up with `./setup.sh --model glimmer --vision`. Without one, JADE_VISION=1 alone runs the encoder on the CPU.
+Environment=JADE_DATA=@HOME@/jade-data
+Environment=JADE_GLIMMER_VISION_WEIGHTS=@HOME@/jade-data/glimmer/vision
+Environment="JADE_ENGINE_CMD=env CUDA_VISIBLE_DEVICES=0 @HOME@/jade/jade --model @HOME@/jade-data/glimmer/Muse-Glimmer-1.5-30B-NVFP4 --draft @HOME@/jade-data/glimmer/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --serve"
+ExecStart=/usr/bin/flock /tmp/minillm-gpu.lock @HOME@/jade/server/run.sh
+Restart=on-failure
+RestartSec=5
+LimitMEMLOCK=infinity
+[Install]
+WantedBy=multi-user.target
