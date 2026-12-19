@@ -19,6 +19,12 @@ Environment=JADE_DATA=@HOME@/jade-data
 # <data>/dflash2/model-ft.safetensors (not published; +12.5% decode on held-out pi sessions here), uncomment:
 #Environment=QWEN4_DF_WEIGHTS=ft
 Environment="JADE_ENGINE_CMD=env CUDA_VISIBLE_DEVICES=0 @HOME@/jade/jade --serve"
+# Muse Glimmer 1.5 30B instead of Qwen4 (weights from ./setup.sh --model glimmer; ./setup.sh --model glimmer --service
+# installs the unit with these changes): add JADE_FAMILY=glimmer and set JADE_MODEL_ID=Muse-Glimmer-1.5-30B on the
+# first Environment line, and replace the engine line above with
+#Environment="JADE_ENGINE_CMD=env CUDA_VISIBLE_DEVICES=0 @HOME@/jade/jade --model @HOME@/jade-data/glimmer/Muse-Glimmer-1.5-30B-NVFP4 --draft @HOME@/jade-data/glimmer/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --serve"
+# Image input works the same way for Glimmer (JADE_VISION=1, its encoder on the second GPU, else on the CPU: ~5 s for
+# a 400-row image), with its weights from ./setup.sh --model glimmer --vision. One model runs at a time on the 5090.
 # The service holds the one GPU lock for its whole life: benches and experiments queue behind it.
 ExecStart=/usr/bin/flock /tmp/minillm-gpu.lock @HOME@/jade/server/run.sh
 Restart=on-failure

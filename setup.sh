@@ -2,13 +2,18 @@
 # jade setup: from a fresh clone to a server you can start. Safe to run again: every step skips what is already done.
 #
 #   ./setup.sh                  check the machine, build ./jade, create .venv, download the weights (~38 GB)
-#   ./setup.sh --vision         also enable image input: torch in .venv and the vision tower's weights (0.9 GB)
+#   ./setup.sh --model glimmer  the same for Muse Glimmer 1.5 30B instead of Qwen4-35B-A3B (weights ~18 GB)
+#   ./setup.sh --vision         also enable image input: torch in .venv and the vision tower's weights (0.9 GB; Muse
+#                               Glimmer: 3.8 GB, and transformers)
 #   ./setup.sh --service        also install and start the systemd unit jade.service (needs sudo)
 #   ./setup.sh --check          only check the machine and report what each step would do; changes nothing
 #
 # Options:
+#   --model M      the model: qwen4 (Qwen4-35B-A3B, the default) or glimmer (Muse Glimmer 1.5 30B); also $JADE_MODEL.
+#                  Both can be set up in the same data directory; ./run.sh --model M picks the one to serve
 #   --data DIR     where the weights go (default $JADE_DATA, else ~/jade-data)
-#   --from DIR     reuse weights from an existing data directory (hard links on the same filesystem, else copies)
+#   --from DIR     reuse weights from an existing data directory (hard links on the same filesystem, else copies);
+#                  for Glimmer also a directory holding the Hugging Face repos as downloaded
 #   --cuda DIR     the CUDA toolkit to build with (default $CUDA, else the newest /usr/local/cuda-13*)
 #   --gguf Q       the model file: UD-Q4_K_XL (default, 36 GB) or UD-Q6_K_XL (52 GB: experts in Q6_K, for a GPU of
 #                  48 GB or more such as the RTX PRO 6000); also $JADE_GGUF. Start it with JADE_GGUF=Q ./run.sh
@@ -16,19 +21,20 @@
 #   -h, --help     this help
 #
 # Needs: Linux, an NVIDIA RTX 5090 or RTX PRO 6000 (Blackwell, sm_120) with driver 580 or newer, the CUDA 13 toolkit, gcc with OpenMP, make, curl,
-# python3 3.10 or newer, ~50 GB of free disk and 32 GB of RAM or more. Image input is optional and runs on a second
+# python3 3.10 or newer, ~50 GB of free disk (Glimmer: ~20 GB) and 32 GB of RAM or more (Glimmer: 16 GB). Image input is optional and runs on a second
 # GPU if there is one, else on the CPU.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")" && pwd)
 DATA=${JADE_DATA:-$HOME/jade-data}
 CUDA_DIR=${CUDA:-}
-VISION=0 SERVICE=0 CHECK=0 FROM=
+VISION=0 SERVICE=0 CHECK=0 FROM= MODEL=${JADE_MODEL:-qwen4}
 PORT=8087
 
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; }
 while [ $# -gt 0 ]; do
     case $1 in
+        --model) MODEL=${2:?--model needs qwen4 or glimmer}; shift 2 ;;
         --vision) VISION=1; shift ;;
         --service) SERVICE=1; shift ;;
         --check|--dry-run) CHECK=1; shift ;;
@@ -41,6 +47,8 @@ while [ $# -gt 0 ]; do
     esac
 done
 DATA=${DATA/#\~/$HOME}
+case $MODEL in qwen4|glimmer) ;; *) echo "--model $MODEL: qwen4 or glimmer" >&2; exit 2 ;; esac
+[ "$MODEL" = glimmer ] && [ -n "${JADE_GGUF:-}" ] && { echo "--gguf is for Qwen4 only" >&2; exit 2; }
 
 if [ -t 1 ]; then B=$'\e[1m' G=$'\e[32m' Y=$'\e[33m' R=$'\e[31m' N=$'\e[0m'; else B= G= Y= R= N=; fi
 step() { printf '\n%s==> %s%s\n' "$B" "$*" "$N"; }
@@ -87,7 +95,8 @@ if [ "$NGPU" -gt 1 ]; then
     [ $VISION = 1 ] && info "image input will run on the other GPU"
 elif [ $VISION = 1 ]; then
     gmem=$(printf '%s' "$gpu" | awk -F', ' '{print $4 + 0}')   # MiB
-    if [ "$gmem" -ge 49152 ]; then info "one GPU of $((gmem / 1024)) GiB: image input will run on it, beside the engine"
+    if [ "$MODEL" = glimmer ]; then info "one GPU: image input will run on the CPU (about 5 s for a 400-row image)"
+    elif [ "$gmem" -ge 49152 ]; then info "one GPU of $((gmem / 1024)) GiB: image input will run on it, beside the engine"
     else info "one GPU: image input will run on the CPU (about 1.5 s for a 500-token screenshot)"; fi
 fi
 
@@ -120,12 +129,26 @@ $PY -c 'import sys; sys.exit(sys.version_info < (3, 10))' || die "python3 is $py
 ok "Python $pyver"
 
 mem=$(awk '/^MemTotal:/ { print $2 * 1024 }' /proc/meminfo)
+if [ "$MODEL" = glimmer ]; then
+    [ "$mem" -ge 15000000000 ] || die "$(gib "$mem") of RAM: Muse Glimmer needs 16 GB at the very least."
+    ok "$(gib "$mem") of RAM"
+    # VRAM: the engine takes ~21.5 GB at the default 128K context (the weights 17 GB, the K/V cache, the graphs)
+    gtot=$(printf '%s' "$gpu" | awk -F', ' '{print $4 + 0}')
+    [ "$gtot" -ge 30000 ] || die "$gname has $((gtot / 1024)) GiB: Muse Glimmer needs ~22 GB of VRAM."
+    gused=$(nvidia-smi -i "$gidx" --query-gpu=memory.used --format=csv,noheader,nounits 2>/dev/null | head -1)
+    if [ "${gused:-0}" -gt $((gtot - 23000)) ] 2>/dev/null; then
+        warn "VRAM: $((gused / 1024)) of $((gtot / 1024)) GiB are in use now; Muse Glimmer needs ~22 GB free when it starts"
+        info "(stop whatever holds the GPU, e.g. a running jade.service with the other model, before ./run.sh)"
+    else ok "VRAM: $((gtot / 1024)) GiB, ~22 GB of it for Muse Glimmer"; fi
+else
 [ "$mem" -ge 16000000000 ] || die "$(gib "$mem") of RAM: jade keeps an 11.5 GB table in pinned memory and needs 16 GB at the very least (32 GB or more recommended)."
 if [ "$mem" -lt 32000000000 ]; then warn "$(gib "$mem") of RAM: 11.5 GB of it stays pinned while jade runs; 32 GB or more is recommended"
 else ok "$(gib "$mem") of RAM (11.5 GB of it stays pinned while jade runs)"; fi
+fi
 
 # Disk: the files that are not there yet (by size), plus the engine's requant/ cache (~14 GB, written at first start).
 need=0
+if [ "$MODEL" = qwen4 ]; then
 export JADE_GGUF=${JADE_GGUF:-UD-Q4_K_XL}
 case $JADE_GGUF in
     UD-Q4_K_XL) s1=24719106144 s2=11520258240 ;;
@@ -135,14 +158,25 @@ esac
 want=("Qwen4-35B-A3B-$JADE_GGUF-00001-of-00002.gguf $s1" "Qwen4-35B-A3B-$JADE_GGUF-00002-of-00002.gguf $s2"
       "dflash2/model.safetensors 790326352")
 [ $VISION = 1 ] && want+=("vision/visual.safetensors 893182280")
+else   # path in DATA, size, the path in a --from directory holding the Hugging Face repos
+NV=Muse-Glimmer-1.5-30B-NVFP4
+want=("glimmer/$NV/model-00001-of-00005.safetensors 4453729620 $NV/model-00001-of-00005.safetensors"
+      "glimmer/$NV/model-00002-of-00005.safetensors 4486716256 $NV/model-00002-of-00005.safetensors"
+      "glimmer/$NV/model-00003-of-00005.safetensors 4486716240 $NV/model-00003-of-00005.safetensors"
+      "glimmer/$NV/model-00004-of-00005.safetensors 2243357852 $NV/model-00004-of-00005.safetensors"
+      "glimmer/$NV/tokenizer.json 28129897 $NV/tokenizer.json"
+      "glimmer/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf 1883980192 Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")
+[ $VISION = 1 ] && want+=("glimmer/vision/model.safetensors 3843794088 -")
+fi
 for w in "${want[@]}"; do
-    f=${w% *} size=${w#* }
+    read -r f size alt <<< "$w"
     have=$(stat -c %s "$DATA/$f" 2>/dev/null || stat -c %s "$DATA/$f.part" 2>/dev/null || echo 0)
     [ "$have" = "$size" ] && continue
     [ -n "$FROM" ] && [ "$(stat -c %s "$FROM/$f" 2>/dev/null || echo 0)" = "$size" ] && continue   # linked, not copied
+    [ -n "$FROM" ] && [ -n "$alt" ] && [ "$(stat -c %s "$FROM/$alt" 2>/dev/null || echo 0)" = "$size" ] && continue
     need=$((need + size - have))
 done
-[ -n "$(ls -A "$DATA/requant" 2>/dev/null)" ] || need=$((need + 14000000000))
+[ "$MODEL" = glimmer ] || [ -n "$(ls -A "$DATA/requant" 2>/dev/null)" ] || need=$((need + 14000000000))
 d=$DATA; while [ ! -d "$d" ]; do d=$(dirname "$d"); done
 free=$(df -PB1 "$d" | awk 'NR == 2 { print $4 }')
 if [ "$need" -eq 0 ]; then ok "disk: the weights and the cache are already in $DATA"
@@ -172,6 +206,9 @@ step "Python environment (.venv)"
 VPY=$ROOT/.venv/bin/python
 reqs=("$ROOT/requirements.txt"); mods="jinja2, tokenizers"
 if [ $VISION = 1 ]; then reqs=("$ROOT/requirements-vision.txt"); mods="jinja2, tokenizers, torch, safetensors, PIL, numpy"; fi
+if [ $VISION = 1 ] && [ "$MODEL" = glimmer ]; then
+    reqs=("$ROOT/requirements-vision-glimmer.txt"); mods="$mods, transformers.models.muse_glimmer"
+fi
 if [ -x "$VPY" ] && "$VPY" -c "import $mods" 2>/dev/null; then
     ok ".venv has the packages ($mods)"
 elif [ $CHECK = 1 ]; then
@@ -199,14 +236,15 @@ fi
 
 # ---------------------------------------------------------------------------------------------------------------------
 step "Weights in $DATA"
-dl=(); [ $VISION = 1 ] || dl+=(--no-vision); [ -n "$FROM" ] && dl+=(--from "$FROM")
+dl=(--model "$MODEL"); [ $VISION = 1 ] || dl+=(--no-vision); [ -n "$FROM" ] && dl+=(--from "$FROM")
 if [ $CHECK = 1 ]; then
     if [ -d "$DATA" ]; then
         info "verifying what is there (sha256, about a minute):"
         JADE_DATA="$DATA" "$ROOT/tools/download.sh" --check "${dl[@]}" 2>&1 | sed -u 's/^/          /' &&
             ok "all weights present and verified" || info "would download what is missing above"
     else
-        info "would download the weights (~38 GB) into $DATA"
+        [ "$MODEL" = glimmer ] && info "would download the weights (~18 GB) into $DATA/glimmer" ||
+            info "would download the weights (~38 GB) into $DATA"
     fi
 else
     info "files already there are verified (sha256, about a minute) and kept; the rest is downloaded (resumable)"
@@ -221,8 +259,13 @@ if [ $SERVICE = 1 ]; then
     step "systemd service (jade.service)"
     command -v systemctl >/dev/null || die "systemctl not found: --service needs systemd. Use ./run.sh instead."
     unit=$(mktemp); trap 'rm -f "$unit"' EXIT
-    sed -e '/^# Template: install with/d' -e '/^#   sed -e /d' -e "s|@HOME@/jade/|$ROOT/|g" -e "s|JADE_DATA=@HOME@/jade-data|JADE_DATA=$DATA|" \
+    sed -e '/^# Template: install with/d' -e '/^#   sed -e /d' -e "s|@HOME@/jade/|$ROOT/|g" -e "s|@HOME@/jade-data/|$DATA/|g" -e "s|JADE_DATA=@HOME@/jade-data|JADE_DATA=$DATA|" \
         -e "s|@USER@|$USER|g" -e "s|@HOME@|$HOME|g" "$ROOT/deploy/jade.service" > "$unit"
+    if [ "$MODEL" = glimmer ]; then   # the template's Muse Glimmer lines replace the Qwen4 ones
+        sed -i -e 's|^Description=jade: Qwen4-35B-A3B|Description=jade: Muse Glimmer 1.5 30B|' \
+            -e 's|^\(Environment=CUDA_VISIBLE_DEVICES=0 JADE_PORT=[0-9]*\) JADE_MODEL_ID=Qwen4-35B-A3B$|\1 JADE_FAMILY=glimmer JADE_MODEL_ID=Muse-Glimmer-1.5-30B|' \
+            -e '/^Environment="JADE_ENGINE_CMD=/d' -e 's|^#\(Environment="JADE_ENGINE_CMD=.*--model .*\)$|\1|' "$unit"
+    fi
     if [ $VISION = 1 ]; then
         if [ "$NGPU" -gt 1 ]; then   # the server sees both GPUs and puts the tower on the second; the engine keeps device 0
             sed -i "s|^Environment=CUDA_VISIBLE_DEVICES=0 JADE_PORT=\(.*\)$|Environment=CUDA_VISIBLE_DEVICES=0,1 JADE_PORT=\1 JADE_VISION=1 JADE_VISION_DEVICE=cuda:1|" "$unit"
@@ -256,7 +299,7 @@ fi
 
 # ---------------------------------------------------------------------------------------------------------------------
 step "Done"
-vflag=; [ $VISION = 1 ] && vflag=" --vision"
+vflag=; [ "$MODEL" = glimmer ] && vflag=" --model glimmer"; [ $VISION = 1 ] && vflag="$vflag --vision"
 [ $CHECK = 1 ] && echo "    This was a check. Run ./setup.sh$vflag without --check to do the steps above."
 if [ $SERVICE = 1 ]; then
     [ $CHECK = 1 ] && s="would run" || s=runs
@@ -270,12 +313,17 @@ else
     Or run it as a systemd service that starts at boot: ./setup.sh$vflag --service
 EOF
 fi
+if [ "$MODEL" = glimmer ]; then
+    first="Loading takes about a minute."; id=Muse-Glimmer-1.5-30B; effort=low
+else
+    first="The first start converts the experts' weights once (a few minutes, written to $DATA/requant/);
+    later starts take under a minute."; id=Qwen4-35B-A3B; effort=none
+fi
 cat <<EOF
 
-    The first start converts the experts' weights once (a few minutes, written to $DATA/requant/);
-    later starts take under a minute. Then try it:
+    $first Then try it:
 
         curl -s http://127.0.0.1:$PORT/health
         curl -s http://127.0.0.1:$PORT/v1/chat/completions -H 'Content-Type: application/json' \\
-          -d '{"model": "Qwen4-35B-A3B", "messages": [{"role": "user", "content": "Say hello."}], "reasoning_effort": "none"}'
+          -d '{"model": "$id", "messages": [{"role": "user", "content": "Say hello."}], "reasoning_effort": "$effort"}'
 EOF
