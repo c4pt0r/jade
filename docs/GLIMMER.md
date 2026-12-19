@@ -11,6 +11,7 @@ the best of the three on `~/glimmer/bench/glimmer_bench.py`).
   beaten through the server: decode **257 / 186 / 450 tok/s**, TTFT **343 ms / 1.48 s / 7.48 s** (section 14); 1M
   tokens fit and a needle is found at 128K-1M (section 13).
 
+    ./setup.sh --model glimmer && ./run.sh --model glimmer                         # the user path (README)
     jade --model Muse-Glimmer-1.5-30B-NVFP4 --ids @prompt.ids -n 256               # the NVFP4 checkpoint's directory
     jade --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --ids @prompt.ids -n 256      # or the Q4_K GGUF (phases 1-2)
     jade --model ... --ids @text.ids --ppl                                           # perplexity, llama-perplexity's way

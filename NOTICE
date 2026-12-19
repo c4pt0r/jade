@@ -6,3 +6,5 @@ Third-party parts keep their own licenses:
   Qwen's chat encoder (Apache-2.0), credited in the file headers.
 - data/dflash2/: Basalt's draft vocabulary list (MIT, license file alongside).
 - ref/: the Qwen4 tokenizer, chat template and configs (Apache-2.0, Qwen).
+- ref/glimmer/: the Muse Glimmer 1.5 tokenizer, chat template and configs (Apache-2.0, Meta; use is subject to
+  Meta's Muse Glimmer usage policy).

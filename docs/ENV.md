@@ -176,12 +176,13 @@ Server settings for Muse Glimmer (`server/glimmer_chat.py`):
 
 | variable | default | meaning |
 |---|---|---|
-| `JADE_FAMILY` | `qwen4` | `glimmer`: the engine is `jade --model FILE.gguf --serve` (give it with `JADE_ENGINE_CMD`), prompts use Glimmer's chat format |
+| `JADE_MODEL` | `qwen4` | `./run.sh`, `./setup.sh`, `tools/download.sh`: `glimmer` sets up / serves Muse Glimmer (as `--model glimmer`): `run.sh` then sets `JADE_FAMILY` and `JADE_ENGINE_CMD` itself |
+| `JADE_FAMILY` | `qwen4` | `glimmer`: the engine is `jade --model DIR --draft FILE.gguf --serve` (give it with `JADE_ENGINE_CMD`), prompts use Glimmer's chat format |
 | `JADE_GLIMMER_REF` | `ref/glimmer` | the chat template, tokenizer and generation config |
 | `JADE_GLIMMER_EFFORT` | `high` | reasoning effort of a request that names none (low / medium / high / xhigh; off reads as low) |
 | `JADE_GLIMMER_DATE` | today | the template's "Current date" (fix it to make prompts repeat across days) |
 | `JADE_VISION` (glimmer) | 0 | 1: image input for Muse Glimmer: the perception encoder in the server on `JADE_VISION_DEVICE` (default cuda:1 with two GPUs); the engine must load the NVFP4 checkpoint (GLIMMER.md section 15) |
-| `JADE_GLIMMER_VISION_WEIGHTS` | `~/glimmer/models/Muse-Glimmer-1.5-30B` | the checkpoint directory (BF16) whose `model.vision_tower.*`, `vision_adapter.*`, `vision_projection.*` the encoder loads |
+| `JADE_GLIMMER_VISION_WEIGHTS` | `$JADE_DATA/glimmer/vision` | the encoder's weights: jade's vision directory (`config.json` and `model.safetensors`, from `tools/download.sh --model glimmer`), or a BF16 checkpoint directory whose `model.vision_tower.*`, `vision_adapter.*`, `vision_projection.*` the encoder loads |
 | `JADE_GLIMMER_TRANSFORMERS` | unset | a directory put first on sys.path that holds transformers >= 5.27 (with `muse_glimmer`), regex and huggingface_hub and their dist-info, when the server's Python has none |
 | `JADE_VISION_DTYPE` (glimmer) | `fp32` | the encoder's arithmetic: `fp32` (matches transformers' fp32 forward), `tf32`, `bf16` (4x faster; some rows drift) |
 

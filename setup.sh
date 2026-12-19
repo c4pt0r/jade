@@ -314,7 +314,7 @@ else
 EOF
 fi
 if [ "$MODEL" = glimmer ]; then
-    first="Loading takes about a minute."; id=Muse-Glimmer-1.5-30B; effort=low
+    first="Loading takes under a minute."; id=Muse-Glimmer-1.5-30B; effort=low
 else
     first="The first start converts the experts' weights once (a few minutes, written to $DATA/requant/);
     later starts take under a minute."; id=Qwen4-35B-A3B; effort=none

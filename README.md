@@ -2,20 +2,22 @@
 
 <p align="center"><img src="docs/img/poster.png" alt="jade: decode 664 tok/s on reasoning replies, 1,209 on edits, 540 on chat, on one RTX 5090" width="540"></p>
 
-jade runs **Qwen4-35B-A3B on a single NVIDIA RTX 5090** behind an OpenAI-compatible API. It is tuned for one user at
-a time, such as a coding agent working through a long session: it keeps the time to each token short rather than
-serving many users at once. It is a C/CUDA inference engine with a small Python server in front of it, and no
+<p align="center"><sub>(The poster shows Qwen4-35B-A3B.)</sub></p>
+
+jade runs a model **on a single NVIDIA RTX 5090** behind an OpenAI-compatible API: **Qwen4-35B-A3B** (the default) or
+**Muse Glimmer 1.5 30B**, chosen at setup. It is tuned for one user at a time, such as a coding agent working through
+a long session: it keeps the time to each token short rather than serving many users at once. It is a C/CUDA inference engine with a small Python server in front of it, and no
 framework underneath.
 
 - **OpenAI-compatible chat completions**: streaming, tool calls, reasoning (`reasoning_effort`), stop strings, usage
   with cached-token counts. Works with the OpenAI SDKs, the pi coding agent and other OpenAI-compatible clients.
 - **Fast single-session decode**: speculative decoding with two drafters, exact sampling (the output distribution is
   the model's own).
-- **Fast prompt reading**: tens of thousands of prompt tokens a second, and a multi-turn conversation reads only what
-  is new each turn.
-- **Long context**: 256K tokens by default, up to 1M.
+- **Fast prompt reading**: tens of thousands of prompt tokens a second with Qwen4 (about 12 thousand with the dense
+  Glimmer), and a multi-turn conversation reads only what is new each turn.
+- **Long context**: Qwen4 256K tokens by default, up to 1M; Muse Glimmer 128K by default, up to 1M.
 - **Repeatable**: the same request gives the same output.
-- **Optional image input**, on a second GPU or on the CPU. Text needs only the 5090.
+- **Optional image input** for both models, on a second GPU or on the CPU. Text needs only the 5090.
 - **One command to set up**: `./setup.sh` checks the machine, builds, and downloads the pinned, checksummed weights.
 
 ## Requirements
@@ -28,17 +30,29 @@ framework underneath.
 | CUDA | the CUDA **13** toolkit (`nvcc`), to build; tested with 13.4 |
 | Build tools | gcc with OpenMP, make, curl |
 | Python | 3.10 or newer, with `venv` (the server's packages go into `.venv`) |
-| Disk | ~50 GB: ~38 GB of weights, plus ~11 GB the engine writes at its first start |
-| RAM | 32 GB or more recommended: an 11.5 GB part of the model stays in pinned host memory |
+
+What differs per model:
+
+| | Qwen4-35B-A3B (default) | Muse Glimmer 1.5 30B |
+|---|---|---|
+| Disk | ~50 GB: ~38 GB of weights, plus ~11 GB the engine writes at its first start | ~18 GB of weights |
+| RAM | 32 GB or more recommended: an 11.5 GB part of the model stays in pinned host memory | 16 GB or more |
+| VRAM | the whole 5090 | ~22 GB at the default 128K context |
+| Image input adds | 0.9 GB of weights, torch | 3.8 GB of weights, torch and transformers 5.27 or newer |
+| Tested on | RTX 5090, RTX PRO 6000 Blackwell | RTX 5090 |
+
+Both can be set up in the same data directory; one is served at a time.
 
 ## Quick start
+
+### Qwen4-35B-A3B
 
     git clone https://github.com/c4pt0r/jade && cd jade && ./setup.sh
 
 `setup.sh` checks the machine and tells you what is missing and how to fix it, builds `./jade`, creates `.venv` with
 the server's packages, and downloads the weights into `~/jade-data` (pinned revisions, sha256-checked, resumable). It
 is safe to run again: every step skips what is already done. `./setup.sh --check` only reports, and
-`./setup.sh --help` lists the options (`--vision`, `--service`, `--data DIR`, `--from DIR`, `--cuda DIR`).
+`./setup.sh --help` lists the options (`--model`, `--vision`, `--service`, `--data DIR`, `--from DIR`, `--cuda DIR`).
 
 Then start the server:
 
@@ -54,7 +68,28 @@ when it is ready. Try it:
       "reasoning_effort": "none"
     }'
 
+### Muse Glimmer 1.5 30B
+
+    git clone https://github.com/c4pt0r/jade && cd jade && ./setup.sh --model glimmer
+    ./run.sh --model glimmer
+
+The same steps, with Meta's NVFP4 checkpoint and its draft model (into `~/jade-data/glimmer/`). If you already
+downloaded the Hugging Face repos, `--from DIR` links them instead (DIR holding `Muse-Glimmer-1.5-30B-NVFP4/` and
+`Muse-Glimmer-1.5-30B-GGUF/`). The server listens on the same address with the model id `Muse-Glimmer-1.5-30B` and
+is ready in under a minute:
+
+    curl -s http://127.0.0.1:8087/v1/chat/completions -H 'Content-Type: application/json' -d '{
+      "model": "Muse-Glimmer-1.5-30B",
+      "messages": [{"role": "user", "content": "Write a haiku about GPUs."}],
+      "reasoning_effort": "low"
+    }'
+
+Glimmer always thinks: `reasoning_effort` is `low`, `medium`, `high` (the default) or `xhigh`, and `none` reads as
+`low`. `JADE_MODEL=glimmer` in the environment does the same as `--model glimmer` for both scripts.
+
 ### What setup downloads
+
+Qwen4-35B-A3B:
 
 | | source | size |
 |---|---|---|
@@ -62,12 +97,21 @@ when it is ready. Try it:
 | DFlash2 draft model | [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), revision `162f0a5` | 0.8 GB |
 | vision tower (`--vision` only) | the `model.visual.*` tensors of [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), revision `c93e56b`, fetched by range requests | 0.9 GB |
 
-The tokenizer and chat template ship in `ref/`. Set `HF_TOKEN` if your Hugging Face access needs one, and
+Muse Glimmer 1.5 30B (`--model glimmer`):
+
+| | source | size |
+|---|---|---|
+| the model, NVFP4 safetensors (the language model's four shards) | [meta-models/Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), revision `10be8b0` | 15.7 GB |
+| DFlash-2 draft model, INT4 GGUF | [meta-models/Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF), revision `916bf4e` | 1.9 GB |
+| vision encoder (`--vision` only) | the vision tensors of [meta-models/Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (BF16), revision `4bc2b40`, fetched by range requests | 3.8 GB |
+
+The tokenizers and chat templates ship in `ref/`. Set `HF_TOKEN` if your Hugging Face access needs one, and
 `--from DIR` to reuse weights you already have.
 
 ## Use it from clients
 
-Any OpenAI-compatible client works: point it at `http://127.0.0.1:8087/v1`, model `Qwen4-35B-A3B`, any API key.
+Any OpenAI-compatible client works: point it at `http://127.0.0.1:8087/v1`, model `Qwen4-35B-A3B` (or
+`Muse-Glimmer-1.5-30B` when serving Glimmer), any API key. `GET /v1/models` names the model being served.
 
 **OpenAI Python SDK**
 
@@ -78,7 +122,7 @@ client = OpenAI(base_url="http://127.0.0.1:8087/v1", api_key="local")
 stream = client.chat.completions.create(
     model="Qwen4-35B-A3B",
     messages=[{"role": "user", "content": "Explain Python's GIL in two sentences."}],
-    reasoning_effort="low",     # none | low | medium | high | xhigh
+    reasoning_effort="low",     # none | low | medium | high | xhigh (Glimmer: low to xhigh)
     stream=True,
 )
 for chunk in stream:
@@ -115,7 +159,21 @@ The model's thinking streams separately, as `reasoning_content` deltas. `reasoni
 }
 ```
 
-then `pi --model jade/Qwen4-35B-A3B`. With image input on, list `"input": ["text", "image"]`.
+then `pi --model jade/Qwen4-35B-A3B`. With image input on, list `"input": ["text", "image"]`. For Muse Glimmer, the
+model entry is:
+
+```json
+{
+  "id": "Muse-Glimmer-1.5-30B",
+  "name": "Muse Glimmer 1.5 30B (jade)",
+  "reasoning": true,
+  "input": ["text"],
+  "contextWindow": 131072,
+  "maxTokens": 16384,
+  "thinkingLevelMap": { "off": "low", "minimal": "low", "low": "low", "medium": "medium",
+                        "high": "high", "xhigh": "xhigh", "max": "xhigh" }
+}
+```
 
 **Others**: anything that speaks the OpenAI chat completions API (editor plugins, agent frameworks, `curl`). The
 server implements `POST /v1/chat/completions`, `GET /v1/models`, `GET /health` and Prometheus metrics at
@@ -129,9 +187,11 @@ server implements `POST /v1/chat/completions`, `GET /v1/models`, `GET /health` a
 |---|---|---|
 | `JADE_PORT` | 8087 | listen port (also `./run.sh --port`) |
 | `JADE_HOST` | 127.0.0.1 | listen address (there is no authentication; see Limitations) |
+| `JADE_MODEL` | `qwen4` | the model to serve: `qwen4` or `glimmer` (also `./run.sh --model`) |
 | `JADE_DATA` | `~/jade-data` | where the weights are |
-| `QWEN4_MAX_CTX` | 262144 | context length in tokens, up to 2096128 |
-| `JADE_MODEL_ID` | `Qwen4-35B-A3B` | the model id clients use |
+| `QWEN4_MAX_CTX` | 262144 | Qwen4's context length in tokens, up to 2096128 |
+| `GLIMMER_MAX_CTX` | 131072 | Muse Glimmer's context length in tokens, up to 1048576 |
+| `JADE_MODEL_ID` | `Qwen4-35B-A3B` / `Muse-Glimmer-1.5-30B` | the model id clients use |
 | `JADE_TEMPERATURE`, `JADE_TOP_P`, `JADE_TOP_K` | 1.0, 0.95, 20 | sampling for requests that do not set it |
 | `JADE_VISION` | 0 | 1: image input on (as `./run.sh --vision`) |
 
@@ -149,6 +209,10 @@ Off by default. To accept `image_url` parts (data URLs or http(s) URLs):
 The vision tower runs beside the engine, which fills the 5090: on a second GPU if there is one (50–150 ms an image on
 an RTX 3090), else on the CPU (about 1.5 s for a 500-token screenshot). Details: [docs/VISION.md](docs/VISION.md).
 
+For Muse Glimmer, `./setup.sh --model glimmer --vision` (torch, transformers and the 3.8 GB encoder) and
+`./run.sh --model glimmer --vision`. Its encoder is larger: about 0.4 s for a 640x420 image on an RTX 3090, about 5 s
+on the CPU. Details: [docs/GLIMMER.md](docs/GLIMMER.md#15-image-input-phase-3).
+
 ### Long context
 
 The default context is 262144 tokens (256K). For more, set `QWEN4_MAX_CTX` before starting, up to 2096128:
@@ -158,15 +222,20 @@ The default context is 262144 tokens (256K). For more, set `QWEN4_MAX_CTX` befor
 Past 256K the attention cache is stored in 8 bits, past 512K in 4 bits, which costs a little precision (see
 Limitations). At 1M tokens the 5090's memory is nearly full.
 
+Muse Glimmer defaults to 131072 tokens (128K); `GLIMMER_MAX_CTX=1048576 ./run.sh --model glimmer` allows 1M. Past
+256K its global layers' attention cache is stored in 4 bits (the format the checkpoint was trained for). Reading a
+very long prompt is slow: its attention is quadratic in the prompt length (128K tokens take ~19 s, 1M ~11 minutes).
+
 ### Running as a service
 
-    ./setup.sh --service           # or: ./setup.sh --vision --service
+    ./setup.sh --service           # or: ./setup.sh --vision --service, ./setup.sh --model glimmer --service
 
 installs [deploy/jade.service](deploy/jade.service) as a systemd unit (with your user, paths and data directory filled
 in), enables it at boot and starts it. Follow it with `journalctl -u jade -f`; change settings with
 `sudo systemctl edit jade` or by editing the unit. The template is text only on one GPU, with commented lines for
-image input and for a locally fine-tuned draft model (`QWEN4_DF_WEIGHTS=ft`, if you have one). jade needs the whole
-5090: list any other service that uses the GPU in the unit's `Conflicts=` line.
+image input, for a locally fine-tuned draft model (`QWEN4_DF_WEIGHTS=ft`, if you have one) and for serving Muse
+Glimmer instead (`--model glimmer` fills those in). jade needs the whole 5090: list any other service that uses the
+GPU in the unit's `Conflicts=` line.
 
 ## Performance
 
@@ -203,6 +272,32 @@ without that cache).
 | 1M tokens | 49.2 s | 21.3k | 490–614 |
 
 A fact planted in the prompt (a "needle") is found at 109K, 248K, 500K and 1M tokens.
+
+### Muse Glimmer 1.5 30B
+
+Measured on the same RTX 5090 on 2026-12-18, through the server, with the published NVFP4 checkpoint and draft model
+and the default settings; mean of 2-3 rounds. Glimmer is a dense model: every generated token reads all 30B
+parameters (Qwen4-35B-A3B reads about 3B), so it generates more slowly than Qwen4 on the same card.
+
+**Generation speed**, tokens/s, greedy, the first 400 generated tokens of 4 prompts per kind:
+
+| kind of reply | tokens/s |
+|---|---|
+| reasoning | 257 |
+| chat | 186 |
+| edits (replies that copy from the context) | 450 |
+
+Without speculative decoding it generates about 104 tokens/s. After a 32K-token prompt, generation stays at 242
+tokens/s.
+
+**Time to first token** of a new prompt, nothing cached:
+
+| prompt length | 4K | 16K | 64K |
+|---|---|---|---|
+| time to first token | 348 ms | 1.50 s | 7.57 s |
+
+Peak VRAM is 21.5 GiB. How this was measured, its quality checks, and the same measurements of other engines on the
+same machine: [docs/GLIMMER.md](docs/GLIMMER.md#17-final-comparison).
 
 ### RTX PRO 6000 Blackwell
 
@@ -259,13 +354,14 @@ jade is specialized on purpose, and the specialization has costs:
 - **One request at a time.** The engine serves a single session; concurrent requests queue in the server and run one
   after another. There is no batching across sessions, so total throughput for many users is far below what a
   batching server reaches on the same GPU.
-- **One model, one quantization.** Only Qwen4-35B-A3B, as unsloth's UD-Q4_K_XL GGUF at pinned revisions (the later
-  revision of shard 1 is not verified). Kernels are written for this model's exact shapes; another model or
-  quantization needs new code.
+- **Two models, one quantization each, one at a time.** Qwen4-35B-A3B as unsloth's UD-Q4_K_XL GGUF at pinned
+  revisions (the later revision of shard 1 is not verified), and Muse Glimmer 1.5 30B as Meta's NVFP4 checkpoint.
+  Kernels are written for these models' exact shapes; another model or quantization needs new code. The 5090 holds
+  one model: switching means restarting the server with the other `--model`.
 - **One GPU: the RTX 5090.** The kernels target sm_120 (TMA bulk copies, `mma.sync` int8, 99 KB of shared memory a
   block, 170 SMs) and assume its 32 GB. jade does not run on older GPUs, and it uses the whole card.
-- **Memory.** About 21 GB of VRAM or more for weights and buffers before the K/V cache, plus host RAM for the 11.5 GB
-  PLE table, which stays in pinned (page-locked) memory.
+- **Memory.** Qwen4: about 21 GB of VRAM or more for weights and buffers before the K/V cache, plus host RAM for the
+  11.5 GB PLE table, which stays in pinned (page-locked) memory. Muse Glimmer: about 22 GB of VRAM at 128K.
 - **Long context trades a little quality for memory.** Past 256K the K/V cache is int8 (to 512K) and Hadamard-rotated
   4-bit beyond; this costs a little precision against bf16 K/V, though a fact planted in the
   prompt is still found at 500K and 1M tokens in 6 of 6 trials. At 1M tokens VRAM is tight.
@@ -276,6 +372,14 @@ jade is specialized on purpose, and the specialization has costs:
 - **Image input is optional and off by default.** The vision tower runs in torch beside the engine: on a second GPU if
   there is one (50–150 ms an image on an RTX 3090), else on the CPU (about 1.5 s for a 500-token screenshot), since the
   engine fills the 5090. Text never needs a second GPU.
+- **Muse Glimmer's NVFP4 output is its own.** The checkpoint quantizes activations to 4 bits as well as weights, as
+  Meta's recipe prescribes, so its text differs token by token from the BF16 model's or a GGUF quantization's: it is
+  not bit-comparable to other quantizations, only statistically (its divergence from BF16 is about the Q4_K GGUF's;
+  docs/GLIMMER.md section 3). Its own output repeats exactly, with and without speculative decoding.
+- **Muse Glimmer specifics.** Thinking cannot be turned off (the lowest effort is `low`). Image input needs a second
+  GPU to be quick; on one GPU the encoder runs on the CPU (about 5 s an image), also on an RTX PRO 6000. Video input is
+  not supported. A prompt with images reuses the cache only up to its first image. Prompts past 128K tokens read
+  slowly (quadratic attention). Glimmer was tested on the RTX 5090 only.
 - **The fine-tuned draft model is not published.** A locally trained one (`QWEN4_DF_WEIGHTS=ft`) decodes ~12.5%
   faster on pi sessions on the reference machine; the public RadixArk checkpoint works, is the default, and is what the
   measurements above use.
@@ -298,6 +402,12 @@ a sparse indexer picks the blocks each token attends to.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): the model, decode, speculative decoding, prefill, long context, the
   server.
 - [docs/OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md): the optimizations, with numbers.
+- [docs/GLIMMER.md](docs/GLIMMER.md): the Muse Glimmer path: its forward, the NVFP4 kernels, the drafter, validation
+  and results.
+
+Muse Glimmer has its own forward in the same engine (`jade --model DIR`), sharing the serve protocol, the window
+policy, the drafters' machinery and the server: NVFP4 weights and activations on the FP4 tensor cores for prompts,
+4-bit GEMVs for decode, the DFlash-2 draft model, and the checkpoint's 4-bit K/V format past 256K.
 
 ## Development
 
@@ -315,7 +425,7 @@ measurements in [docs/BENCHMARKING.md](docs/BENCHMARKING.md).
     data/         small data files download.sh installs (draft vocabulary lists)
     ref/          the checkpoint's HF config, tokenizer and chat template; samples/: example server responses
     deploy/       jade.service (template), Grafana dashboard, scrape config
-    docs/         design, architecture, settings, benchmarking, development rules, protocols
+    docs/         design, architecture, settings, benchmarking, development rules, protocols; GLIMMER.md
 
 **Build and test**
 
@@ -342,7 +452,9 @@ stdin/stdout protocol in [docs/serve-protocol.md](docs/serve-protocol.md); the d
 
 MIT, see [LICENSE](LICENSE). Third-party code and data, and their licenses, are listed in [NOTICE](NOTICE) and
 [data/README.md](data/README.md); the server's credits are in [server/README.md](server/README.md#credits). The model
-weights are Qwen's Qwen4-35B-A3B (quantized by unsloth) and RadixArk's DFlash2 draft model, under their own licenses.
+weights are Qwen's Qwen4-35B-A3B (quantized by unsloth) and RadixArk's DFlash2 draft model, and Meta's Muse Glimmer
+1.5 30B and its draft model (Apache 2.0, with Meta's usage policy, `USAGE_POLICY.md` beside the weights), under their
+own licenses.
 
 Thanks to [instabox.sh](https://instabox.sh) for sponsoring the RTX PRO 6000 machine the PRO 6000 support was built and
 measured on.

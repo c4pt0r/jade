@@ -52,7 +52,7 @@ the GPU lock (`flock /tmp/minillm-gpu.lock <cmd>`; docs/BENCHMARKING.md).
 ## The data directory
 
 `$JADE_DATA` (default `~/jade-data`; `-m DIR` overrides), filled by `tools/download.sh` (which `./setup.sh` runs; it
-pins revisions and checks sha256s; `--from DIR`, `--no-vision`, `--check`):
+pins revisions and checks sha256s; `--model glimmer`, `--from DIR`, `--no-vision`, `--check`):
 
     Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf   the model (unsloth UD-Q4_K_XL, two shards)
     Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf   (shard 2 is the PLE table, kept in pinned RAM)
@@ -62,6 +62,12 @@ pins revisions and checks sha256s; `--from DIR`, `--no-vision`, `--check`):
     dflash2/extra_vocab.txt     draft vocabulary supplement (from data/)
     dflash2/qwen4-mtp.txt       the base draft vocabulary list (from data/)
     vision/visual.safetensors   vision tower weights (image input only)
+    glimmer/                    Muse Glimmer 1.5 30B (tools/download.sh --model glimmer):
+      Muse-Glimmer-1.5-30B-NVFP4/   Meta's NVFP4 checkpoint: model-0000{1..4}-of-00005.safetensors (shard 5, the
+                                    quantized vision encoder, is not used), config.json, tokenizer.json, licenses
+      dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf   the DFlash-2 drafter
+      vision/                   config.json and model.safetensors: the BF16 vision encoder (image input only;
+                                tools/fetch_vision.py --model glimmer)
 
 Pin the GGUF revision: unsloth's later commits (2026-12-07, "Official Qwen4 MTP update") rewrote shard 1, and jade is
 verified with the earlier one (`85a5118`).
