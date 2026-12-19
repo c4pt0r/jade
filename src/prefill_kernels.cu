@@ -542,6 +542,13 @@ static void pf_gemm(const QW &W, int T, int xrows, const PfTile *tiles, const in
 #define PG_DENSE 128, 128, 128, 2, 4             // BM, BN, KS, NS, WR
 #define PG_GROUPED 256, PG_BNE, 128, 2, 8
 #define PG_SPLIT 64, 256, 128, 2, 2   // hc down: 260 rows in 5 row blocks of 64
+#define PG_SPLIT_SMALL 32, 64, 128, 6, 2   // ... for chunks of at most PG_SPLIT_SMALL_T tokens (short prompts, later turns)
+#define PG_SPLIT_SMALL_T 1024
+#define PG_DSMALL 32, 64, 128, 6, 2     // dense products of chunks of at most PG_DSMALL_T tokens (as PG_SPLIT_SMALL)
+#define PG_DSMALL_SW 64, 64, 128, 4, 2  // ... a gate/up pair (SW: a warp's two m16 tiles are 16 gate and 16 up rows)
+#define PG_DSMALL_T 256   // (measured: 512 no gain, 1024 slower at 1024 tokens)
+// ... and only where PG_DENSE would launch few CTAs (wide matrices like DeltaNet's qkvz measured slower on small tiles)
+static inline bool pg_dsmall(const QW &W, int T) { return T <= PG_DSMALL_T && (W.rows + 127) / 128 * ((T + 127) / 128) <= 32; }
 // whether k_pf_gemm takes W (then its input is only the int8 copy)
 extern "C" int k_pf_gemm_ok(QW W) { return (W.type == QT_Q8_0 || W.type == QT_Q4_K) && W.cols % 256 == 0; }
 // Row scales. k_pf_rowq_w: a Q8_0 matrix in place to one scale a row (the largest block scale; codes rounded to it),
@@ -602,15 +609,26 @@ static int pf_gemm_any(QW W, int T, const PfTile *tiles, const int *ntiles, int 
     if (!k_pf_gemm_ok(W) || (SW && W.rows % 256)) return 0;
     const int xr = tiles ? T * 8 : T;
 #define PG_ARGS W, T, xr, tiles, ntiles, max_tiles, xmap, ymap, xq, y, ldy, st, 1, hq, hrow0
+    // short chunks: small tiles (more CTAs, a deeper pipeline); a tile's shape does not change any element's sum
+    const bool sm = !tiles && pg_dsmall(W, T);
     if (W.rowq && !tiles) {   // x to row scales too (in place, a no-op when it has them), then the int32 GEMM
         pf_rowq_x_k<<<T, 256, 0, st>>>(xq, W.cols);
-        pf_gemm<PG_Q8R, PG_DENSE, false, false, SW>(PG_ARGS);
+        if (sm) {
+            if constexpr (SW) pf_gemm<PG_Q8R, PG_DSMALL_SW, false, false, SW>(PG_ARGS);
+            else pf_gemm<PG_Q8R, PG_DSMALL, false, false, SW>(PG_ARGS);
+        } else pf_gemm<PG_Q8R, PG_DENSE, false, false, SW>(PG_ARGS);
     } else if (W.type == QT_Q8_0) {
-        if (!tiles) pf_gemm<QT_Q8_0, PG_DENSE, false, false, SW>(PG_ARGS);
+        if (sm) {
+            if constexpr (SW) pf_gemm<QT_Q8_0, PG_DSMALL_SW, false, false, SW>(PG_ARGS);
+            else pf_gemm<QT_Q8_0, PG_DSMALL, false, false, SW>(PG_ARGS);
+        } else if (!tiles) pf_gemm<QT_Q8_0, PG_DENSE, false, false, SW>(PG_ARGS);
         else if (xmap) pf_gemm<QT_Q8_0, PG_GROUPED, true, true, SW>(PG_ARGS);
         else pf_gemm<QT_Q8_0, PG_GROUPED, true, false, SW>(PG_ARGS);
     } else {
-        if (!tiles) pf_gemm<QT_Q4_K, PG_DENSE, false, false, SW>(PG_ARGS);
+        if (sm) {
+            if constexpr (SW) pf_gemm<QT_Q4_K, PG_DSMALL_SW, false, false, SW>(PG_ARGS);
+            else pf_gemm<QT_Q4_K, PG_DSMALL, false, false, SW>(PG_ARGS);
+        } else if (!tiles) pf_gemm<QT_Q4_K, PG_DENSE, false, false, SW>(PG_ARGS);
         else if (xmap) pf_gemm<QT_Q4_K, PG_GROUPED, true, true, SW>(PG_ARGS);
         else pf_gemm<QT_Q4_K, PG_GROUPED, true, false, SW>(PG_ARGS);
     }
@@ -677,6 +695,9 @@ extern "C" void k_pf_gemm_prep(QW W, int grouped, int sw, int nz, cudaStream_t s
     PgMaps mp;
     const int bm = grouped ? pg_bm(PG_GROUPED) : nz > 1 ? pg_bm(PG_SPLIT) : pg_bm(PG_DENSE);
     pg_wmaps(W.type == QT_Q8_0 && W.rowq ? PG_Q8R : W.type, W, grouped ? 256 : 1, 128, sw ? bm / 2 : bm, mp, st);
+    if (nz > 1 && !grouped && !sw) pg_wmaps(W.type, W, 1, 128, pg_bm(PG_SPLIT_SMALL), mp, st);
+    if (nz == 1 && !grouped)   // the short chunks' tiles too
+        pg_wmaps(W.type == QT_Q8_0 && W.rowq ? PG_Q8R : W.type, W, 1, 128, sw ? pg_bm(PG_DSMALL_SW) / 2 : pg_bm(PG_DSMALL), mp, st);
 }
 extern "C" int k_pf_tile_rows(void) { return PG_BNE; }
 // a short, long Q8_0 matrix (hc down: 260 x 8192) with K split in nz parts: partial products into ws [nz][T][ldy],
@@ -690,7 +711,10 @@ __global__ void pf_sum_k(const float *ws, int nz, int64_t n, float *y) {
 }
 extern "C" void k_pf_gemm_splitk(QW W, int T, QX xq, float *ws, int nz, float *y, int64_t ldy, cudaStream_t st) {
     QX none = {0};
-    pf_gemm<QT_Q8_0, PG_SPLIT, false, false, false>(W, T, T, NULL, NULL, 0, NULL, NULL, xq, ws, ldy, st, nz, none, 0);
+    // short chunks: smaller tiles, so more CTAs and a deeper pipeline (each walks its K part latency-bound); the
+    // elements' accumulation (K order, nz parts summed by pf_sum_k) is the same, so are the results
+    if (T <= PG_SPLIT_SMALL_T) pf_gemm<QT_Q8_0, PG_SPLIT_SMALL, false, false, false>(W, T, T, NULL, NULL, 0, NULL, NULL, xq, ws, ldy, st, nz, none, 0);
+    else pf_gemm<QT_Q8_0, PG_SPLIT, false, false, false>(W, T, T, NULL, NULL, 0, NULL, NULL, xq, ws, ldy, st, nz, none, 0);
     int64_t n = (int64_t)T * ldy;
     pf_sum_k<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(ws, nz, n, y);
 }
