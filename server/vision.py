@@ -237,11 +237,13 @@ def load_tower(ref_dir: str) -> VisionTower:
 
 
 class Picture:
-    """An image of a request: decoded, with the merged grid it gets and the key of its rows in the cache."""
+    """An image of a request: decoded, with the merged grid it gets and the key of its rows in the cache. `img` is None
+    for an image whose rows were cached when the request came: it is decoded only if its rows are needed again."""
 
-    def __init__(self, img: Image.Image, key: bytes, max_pixels: int):
-        self.img, self.key = img, key
-        self.gh, self.gw = merged_grid(img, max_pixels)
+    def __init__(self, img: Image.Image | None, key: bytes, max_pixels: int, grid: tuple[int, int] | None = None,
+                 raw: bytes | None = None):
+        self.img, self.key, self.raw = img, key, raw
+        self.gh, self.gw = grid if grid is not None else merged_grid(img, max_pixels)
 
     @property
     def tokens(self) -> int:
@@ -261,11 +263,22 @@ class Vision:
         self.cache: "collections.OrderedDict[bytes, torch.Tensor]" = collections.OrderedDict()
         self.cache_bytes, self.cache_max = 0, int(env("VISION_CACHE_MB", 1024)) << 20
         self.cache_lock = threading.Lock()
+        self.grids: dict[bytes, tuple[int, int]] = {}      # the merged grid of the images decoded (kept while their rows are cached)
         self.dir = env("VISION_TMP", "/dev/shm" if os.path.isdir("/dev/shm") else "/tmp")
 
     def picture(self, url: str) -> Picture:
         raw = fetch(url)
-        return Picture(decode(raw), self._hash(raw + b"|%d" % self.max_pixels).digest(), self.max_pixels)
+        key = self._hash(raw + b"|%d" % self.max_pixels).digest()
+        with self.cache_lock:       # a chat resends its images every turn: a cached one needs only its grid
+            grid = self.grids.get(key) if key in self.cache else None
+        if grid is not None:
+            return Picture(None, key, self.max_pixels, grid, raw)
+        pic = Picture(decode(raw), key, self.max_pixels)
+        with self.cache_lock:
+            self.grids[key] = (pic.gh, pic.gw)
+            if len(self.grids) > 2 * len(self.cache) + 1024:      # images whose rows were never cached
+                self.grids = {k: g for k, g in self.grids.items() if k in self.cache or k == key}
+        return pic
 
     def rows(self, pic: Picture) -> torch.Tensor:
         with self.cache_lock:
@@ -273,7 +286,8 @@ class Vision:
             if r is not None:
                 self.cache.move_to_end(pic.key)
                 return r
-        pixels, gh, gw = preprocess(pic.img, self.max_pixels)
+        img = pic.img if pic.img is not None else decode(pic.raw)     # evicted since the request came
+        pixels, gh, gw = preprocess(img, self.max_pixels)
         r = self.tower.encode(pixels, gh, gw).cpu()
         assert r.shape[0] == pic.tokens
         with self.cache_lock:
@@ -281,7 +295,8 @@ class Vision:
                 self.cache[pic.key] = r
                 self.cache_bytes += r.numel() * 2
             while self.cache_bytes > self.cache_max and len(self.cache) > 1:
-                _, old = self.cache.popitem(last=False)
+                k, old = self.cache.popitem(last=False)
+                self.grids.pop(k, None)
                 self.cache_bytes -= old.numel() * 2
         return r
 
