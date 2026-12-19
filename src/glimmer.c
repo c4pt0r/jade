@@ -76,7 +76,7 @@ static void gl_load(GModel *m, const char *path) {
     }
     int64_t swa[GL_NL];
     if (gguf_ints(&m->g, "muse-glimmer.attention.sliding_window_pattern", swa, GL_NL) != GL_NL) { fprintf(stderr, "no sliding_window_pattern\n"); exit(1); }
-    gl_set_rope(gguf_float(&m->g, "muse-glimmer.rope.freq_base_swa", 500000.0));
+    gl_set_rope(gguf_float(&m->g, "muse-glimmer.rope.freq_base_swa", 500000.0), m->max_ctx + 2 * MAXT);
     // checks of the constants the kernels hard-code against the file
     double sc = gguf_float(&m->g, "muse-glimmer.final_logit_softcapping", 0), ls = gguf_float(&m->g, "muse-glimmer.logit_scale", 0);
     if (fabs(sc - GL_SOFTCAP) > 1e-6 || fabs(ls - GL_LOGIT_MUL) > 1e-6) { fprintf(stderr, "softcap %g / logit scale %g differ\n", sc, ls); exit(1); }
@@ -180,7 +180,15 @@ static int gprof;
 static const char *gp_name[16];
 static double gp_ms[16];
 static cudaEvent_t gp_ev[2];
-#define GP(name, stmt) do { if (!gprof) { stmt; break; } \
+// GLIMMER_SKIP=group,group: those kernel groups are not launched (timing experiments only: the output is garbage)
+static const char *gskip;
+static int gl_skip(const char *name) {
+    if (!gskip) gskip = getenv("GLIMMER_SKIP") ? getenv("GLIMMER_SKIP") : "";
+    if (!*gskip) return 0;
+    const char *p = strstr(gskip, name);
+    return p && (p == gskip || p[-1] == ',') && (p[strlen(name)] == ',' || !p[strlen(name)]);
+}
+#define GP(name, stmt) do { if (gl_skip(name)) break; if (!gprof) { stmt; break; } \
     if (!gp_ev[0]) { cudaEventCreate(&gp_ev[0]); cudaEventCreate(&gp_ev[1]); } \
     cudaEventRecord(gp_ev[0], m->st); stmt; cudaEventRecord(gp_ev[1], m->st); cudaEventSynchronize(gp_ev[1]); \
     float ms_; cudaEventElapsedTime(&ms_, gp_ev[0], gp_ev[1]); int k_ = 0; \
@@ -197,9 +205,32 @@ static void after_layer(GModel *m, int l, int T) {   // l = 0: the embedding; l:
 }
 // One forward of T rows at device position *m->pos (tokens read from m->tokens[pos ..]). pf: a prefill chunk (GEMMs,
 // attention in one split); otherwise a decode window (GEMVs, split attention). Leaves the final-norm rows in xq.
+// L2 prefetches of a decode window (gl_prefetch): MB of the next GEMV's first rows that the small kernels before it
+// stream into L2. GLIMMER_PF=o,gu1,gu2,down,qkvg overrides (0: none). QK prep: o_proj; attention: gate/up; the norm
+// after o_proj: more gate/up; SwiGLU: down; the norm after down: the next layer's q/k/v/gate (or lm_head).
+static int pf_mb[5] = {-1};
+static int64_t qw_bytes(QW W) { return (int64_t)W.rows * (W.cols / 256) * 144; }
+static GlPf gl_pf(QW W, int64_t off, int mb) {
+    GlPf r = {NULL, 0};
+    int64_t n = (int64_t)mb << 20, tot = qw_bytes(W);
+    if (mb <= 0 || off >= tot) return r;
+    if (n > tot - off) n = tot - off;
+    r.p = W.w + off;
+    r.n = n & ~(int64_t)15;
+    return r;
+}
 static void gl_forward(GModel *m, int T, int pf) {
     cudaStream_t st = m->st;
     if (att_ref < 0) att_ref = env_int("GLIMMER_ATT_REF", 0);
+    if (pf_mb[0] < 0) {
+        int d[5] = {16, 32, 8, 8, 8};
+        if (getenv("GLIMMER_PF")) {
+            memset(d, 0, sizeof d);
+            sscanf(getenv("GLIMMER_PF"), "%d,%d,%d,%d,%d", &d[0], &d[1], &d[2], &d[3], &d[4]);
+        }
+        memcpy(pf_mb, d, sizeof d);
+    }
+    const GlPf none = {NULL, 0};
     GP("embed+norm", gl_embed(m->embed, m->tokens, m->pos, m->h, T, st));
     after_layer(m, 0, T);
     GP("embed+norm", gl_norm_quant(m->h, m->L[0].attn_norm, GL_EPS, m->xq, NULL, T, st));
@@ -207,23 +238,26 @@ static void gl_forward(GModel *m, int T, int pf) {
         GLayer *L = &m->L[l];
         int ny = 1;
         GP("qkvg", gl_mm(m, L->wqkvg, T, m->xq, m->qkvg, GL_QKVG, pf));
-        GP("qk_prep", gl_qk_prep(m->qkvg, L->q_norm, L->k_norm, m->pos, L->local, L->K, L->V, L->ring, m->qh, T, st));
+        GP("qk_prep", gl_qk_prep(m->qkvg, L->q_norm, L->k_norm, m->pos, L->local, L->K, L->V, L->ring, m->qh, T,
+                                 pf ? none : gl_pf(L->wo, 0, pf_mb[0]), st));
         // decode: split the keys (a local layer has at most GL_WIN + T - 1 of them); prefill: the chunk's rows fill the GPU
         int ns = pf ? 1 : L->local ? GL_ATT_SPLIT_LOCAL : m->att_ns, tps = pf ? 1 << 24 : L->local ? GL_ATT_TPS_LOCAL : GL_ATT_TPS_GLOBAL;
         if (att_ref) GP("attention", gl_attention_ref(m->qh, L->K, L->V, L->ring, m->pos, L->local, m->part, m->qkvg, m->xq, NULL, T, st));
-        else GP(L->local ? "attn_local" : "attn_global", gl_attention(m->qh, L->K, L->V, L->ring, m->pos, L->local, ns, tps, m->part, m->qkvg, m->xq, NULL, T, st));
+        else GP(L->local ? "attn_local" : "attn_global", gl_attention(m->qh, L->K, L->V, L->ring, m->pos, L->local, ns, tps, m->part, m->qkvg, m->xq,
+                                                                      NULL, T, pf ? none : gl_pf(L->wgu, 0, pf_mb[1]), st));
         GP("o_proj", gl_mm(m, L->wo, T, m->xq, m->y, GL_HID, pf));
-        GP("norms", gl_add_norm_quant(m->h, m->y, 1, 0, L->post_attn_norm, L->ffn_norm, m->xq, NULL, T, st));
+        GP("norms", gl_add_norm_quant(m->h, m->y, 1, 0, L->post_attn_norm, L->ffn_norm, m->xq, NULL, T,
+                                      pf ? none : gl_pf(L->wgu, (int64_t)pf_mb[1] << 20, pf_mb[2]), st));
         if (pf) {   // gate/up with silu(gate) * up quantized in the epilogue, then down
             if (!k_pf_gemm_swiglu(L->wgu, T, NULL, NULL, 0, NULL, m->xq, m->hq, 0, st)) { fprintf(stderr, "prefill swiglu gemm\n"); exit(1); }
             gl_mm(m, L->wdown, T, m->hq, m->y, GL_HID, 1);
         } else {
             GP("gate_up", gl_mm(m, L->wgu, T, m->xq, m->gu, 2 * GL_FF, 0));
-            GP("swiglu_q", k_quant_x(m->gu, 2 * GL_FF, XM_SWIGLU, T, GL_FF, m->xq, st));
+            GP("swiglu_q", gl_swiglu_quant(m->gu, T, m->xq, gl_pf(L->wdown, 0, pf_mb[3]), st));
             GP("down", ny = gl_mm(m, L->wdown, T, m->xq, m->y, GL_HID, 0));
         }
         GP("norms", gl_add_norm_quant(m->h, m->y, ny, (int64_t)MAXT * GL_HID, L->post_ffn_norm, l + 1 < GL_NL ? m->L[l + 1].attn_norm : m->out_norm,
-                                      m->xq, NULL, T, st));
+                                      m->xq, NULL, T, pf ? none : gl_pf(l + 1 < GL_NL ? m->L[l + 1].wqkvg : m->lm_head, 0, pf_mb[4]), st));
         after_layer(m, l + 1, T);
         if (m->gd && l % 12 == 1 && m->tap_r0 < T)   // the drafter's taps: the residual after layers 1, 13, 25, 37, 49
             GP("taps", gd_tap(m->h + (size_t)m->tap_r0 * GL_HID, T - m->tap_r0, m->gd->taps, l / 12, st));
@@ -422,9 +456,9 @@ static int gl_tbench(GModel *m, int iters) {
 // ---------------------------------------------------------------------------------------------------------------
 // verify window cost (ms) by width, RTX 5090, short context (GLIMMER_TBENCH, gl_gemv): the policy's fixed table, to
 // which the draft's cost is added (output must not depend on timing: docs/DEVELOPMENT.md)
-static const double gl_cost[MAXT + 1] = {0, 12.07, 12.07, 12.21, 12.33, 12.50, 12.67, 12.78, 13.14, 13.63, 13.79, 14.07, 14.42, 14.79,
-                                         14.97, 15.22, 15.47};
-#define GL_DRAFT_MS 1.0
+static const double gl_cost[MAXT + 1] = {0, 10.22, 10.26, 10.37, 10.52, 10.68, 10.83, 11.06, 11.35, 11.71, 11.85, 11.91, 12.13, 12.42,
+                                         12.54, 12.70, 12.86};
+#define GL_DRAFT_MS 1.85
 void gl_pol_init(Policy *p) {
     pol_init(p);
     for (int t = 1; t <= MAXT; t++) p->base[t] = gl_cost[t] + GL_DRAFT_MS;
@@ -448,10 +482,23 @@ static cudaGraphExec_t gl_wgraph(GModel *m, int T) {
     return *ge;
 }
 // verify win[0 .. T) at host_pos (the tokens are copied into place); out[i]: the target's token after row i
+double gl_vgpu_ms;   // GLIMMER_PASSPROF: GPU time of the verify graphs (events around the launch)
 void gl_verify(GModel *m, const int *win, int T, int *out) {
+    static int pp = -1;
+    static cudaEvent_t e0, e1;
+    if (pp < 0 && (pp = getenv("GLIMMER_PASSPROF") != NULL)) { cudaEventCreate(&e0); cudaEventCreate(&e1); }
     CK(cudaMemcpyAsync(m->tokens + m->host_pos, win, T * 4, cudaMemcpyHostToDevice, m->st));
     CK(cudaMemcpyAsync(m->pos, &m->host_pos, 4, cudaMemcpyHostToDevice, m->st));
-    CK(cudaGraphLaunch(gl_wgraph(m, T), m->st));
+    cudaGraphExec_t ge = gl_wgraph(m, T);
+    if (pp) cudaEventRecord(e0, m->st);
+    CK(cudaGraphLaunch(ge, m->st));
+    if (pp) {
+        cudaEventRecord(e1, m->st);
+        cudaEventSynchronize(e1);
+        float ms;
+        cudaEventElapsedTime(&ms, e0, e1);
+        gl_vgpu_ms += ms;
+    }
     CK(cudaMemcpyAsync(out, m->out_tok, T * 4, cudaMemcpyDeviceToHost, m->st));
     CK(cudaStreamSynchronize(m->st));
 }
@@ -550,6 +597,7 @@ static const char *gl_usage =
     "  --draft FILE      the DFlash-2 drafter GGUF (dflash-*.gguf; default $GLIMMER_DRAFT)\n"
     "  --spec            speculative decoding (DFlash-2 + prompt lookup), prints acceptance and speed\n"
     "  --nolookup        no prompt-lookup drafts\n"
+    "  --serve           serve protocol v1 on stdin / stdout (docs/serve-protocol.md), with --draft if given\n"
     "settings: docs/ENV.md, \"Muse Glimmer\"\n";
 
 // --spec: the serve loop's passes on one prompt, greedy (GLIMMER_TEMP / GLIMMER_SEED: sampled); GLIMMER_SPEC_FIXED=k
@@ -607,6 +655,8 @@ static int gl_spec_cli(GModel *m, const int *prompt, int np, int n_gen, int look
                     " verify %.2f ms, draft %.2f ms a pass]\n", np, t1 - t0, emitted, sp.passes, (double)(sp.accepted + sp.passes) / sp.passes,
             sp.lk_passes, sp.lk_passes ? (double)sp.lk_acc / sp.lk_passes + 1 : 0.0, sp.passes > 1 ? (emitted - 1) / (t3 - t2) : 0.0,
             sp.verify_ms / sp.passes, sp.drafts ? sp.draft_ms / sp.drafts : 0.0);
+    extern double gl_vgpu_ms;
+    if (getenv("GLIMMER_PASSPROF")) fprintf(stderr, "wall %.2f ms a pass; verify graphs %.2f ms GPU a pass\n", (t3 - t2) * 1e3 / (sp.passes - 1), gl_vgpu_ms / sp.passes);
     fprintf(stderr, "window widths:");
     for (int t = 1; t <= MAXT; t++) if (sp.hist[t]) fprintf(stderr, " %d:%ld", t, sp.hist[t]);
     fprintf(stderr, "\n");
@@ -615,19 +665,21 @@ static int gl_spec_cli(GModel *m, const int *prompt, int np, int n_gen, int look
 
 int glimmer_main(int argc, char **argv) {
     const char *path = NULL, *ids_arg = NULL, *draft = getenv("GLIMMER_DRAFT");
-    int n_gen = 128, dump = 0, do_ppl = 0, spec = 0, lookup = 1;
+    int n_gen = 128, dump = 0, do_ppl = 0, spec = 0, lookup = 1, serve = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--model") && i + 1 < argc) path = argv[++i];
         else if (!strcmp(argv[i], "--draft") && i + 1 < argc) draft = argv[++i];
         else if (!strcmp(argv[i], "--spec")) spec = 1;
         else if (!strcmp(argv[i], "--nolookup")) lookup = 0;
+        else if (!strcmp(argv[i], "--serve")) serve = 1;
         else if (!strcmp(argv[i], "-n") && i + 1 < argc) n_gen = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ids") && i + 1 < argc) ids_arg = argv[++i];
         else if (!strcmp(argv[i], "--dump")) dump = 1;
         else if (!strcmp(argv[i], "--ppl")) do_ppl = 1;
         else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { fputs(gl_usage, stdout); return 0; }
     }
-    if (!path || !ids_arg) { fputs(gl_usage, stderr); return 1; }
+    if (!path || (!ids_arg && !serve)) { fputs(gl_usage, stderr); return 1; }
+    if (!ids_arg) ids_arg = "";
     static GModel model;
     GModel *m = &model;
     m->max_ctx = env_int("GLIMMER_MAX_CTX", 131072);
@@ -662,6 +714,11 @@ int glimmer_main(int argc, char **argv) {
     double t0 = now();
     gl_load(m, path);
     fprintf(stderr, "loaded in %.1f s; context %d, prefill chunk %d\n", now() - t0, m->max_ctx, m->chunk);
+    if (serve) {
+        if (draft && *draft) m->gd = gd_load(m, draft);
+        glimmer_serve(m);
+        return 0;
+    }
     if (do_ppl) return gl_ppl(m, prompt, np);
     if (draft && *draft && (spec || env_int("GLIMMER_TBENCH", 0))) m->gd = gd_load(m, draft);
     if (spec) return gl_spec_cli(m, prompt, np, n_gen, lookup);

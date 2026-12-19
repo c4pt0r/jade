@@ -59,6 +59,21 @@ __device__ __forceinline__ void quant32(float v, QX q, int64_t r, int cols, int 
     if ((c & 31) == 0) q.d[r * (cols / 32) + c / 32] = d;
 }
 
+// L2 prefetch of a byte range, split over a launch's blocks (thread 0 of block b of nb issues bulk prefetches of up to
+// 1 MB). A decode window's small kernels (QK prep, attention, the norms, SwiGLU) leave DRAM idle for ~25 us a layer;
+// each of them streams the first rows of the next GEMV's weights into L2 meanwhile (the 5090 has 96 MB), so that GEMV
+// starts with part of its matrix on chip. Issued before the grid-dependency wait: weights do not depend on it.
+__device__ __forceinline__ void gl_prefetch(GlPf pf, int b, int nb) {
+    if (!pf.n || threadIdx.x) return;
+    const int64_t per = ((pf.n + nb - 1) / nb + 15) & ~(int64_t)15, lo = b * per, hi = min(pf.n, lo + per);
+    for (int64_t o = lo; o < hi; o += 1 << 20) {
+        const uint32_t sz = (uint32_t)min((int64_t)1 << 20, hi - o);
+        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"((const uint8_t *)pf.p + o), "r"(sz) : "memory");
+    }
+}
+#define PDL_LAUNCH() asm volatile("griddepcontrol.launch_dependents;")
+#define PDL_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
+
 // ---------------------------------------------------------------------------------------------------------------
 // Embedding: Q4_K row of the token, then the weightless RMSNorm (eps 1e-5). One block of 256 threads per row; thread
 // i takes column i of every 256-column super-block.
@@ -116,41 +131,74 @@ extern "C" void gl_norm_quant(const float *h, const float *w, float eps, QX xq, 
 }
 
 // The sandwich step between two matmuls: h += rms(y) * wpost (eps 1e-8), then x = rms(h) * wnext (eps 1e-5) quantized
-// for the next matmul. One block per row; a thread keeps its 26 columns in registers across both reductions.
-// y may come as ny partial sums (a GEMV's K slices, gl_gemv) ys floats apart, added here in slice order.
+// for the next matmul. y may come as ny partial sums (a GEMV's K slices, gl_gemv) ys floats apart, added in slice order.
+// Latency-bound (one block per row; a window has 1..16 rows), so built around one memory round trip: the weights are
+// loaded before the grid-dependency wait, y and h right after it, all at once; thread i holds the columns 4i .. 4i + 3
+// and 3328 + 4i .. as float4, and a 32-column int8 group is 8 consecutive lanes (quant4). The first version (8 columns a
+// thread, strided, and loads after each reduction) took 7.7 us a row; this one ~3.
+#define GL_H2 (GL_HID / 2)
+__device__ __forceinline__ float4 ld4(const float *p) { return *(const float4 *)p; }
+__device__ __forceinline__ float4 add4(float4 a, float4 b) { return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w); }
+__device__ __forceinline__ float sq4(float4 a) { return a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w; }
+// columns c .. c + 3 (c % 4 == 0) of row r into the QX format, the same values as quant32: the 8 lanes of a 32-column
+// group share its absmax, 4 lanes the sum of a 16-column half
+__device__ __forceinline__ void quant4(float4 v, QX q, int64_t r, int cols, int c) {
+    float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 1));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 2));
+    m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, 4));
+    const float d = m / 127.f;
+    const int a = d > 0.f ? __float2int_rn(v.x / d) : 0, b = d > 0.f ? __float2int_rn(v.y / d) : 0;
+    const int e = d > 0.f ? __float2int_rn(v.z / d) : 0, f = d > 0.f ? __float2int_rn(v.w / d) : 0;
+    *(char4 *)(q.q + r * cols + c) = make_char4((signed char)a, (signed char)b, (signed char)e, (signed char)f);
+    int s = a + b + e + f;
+    s += __shfl_xor_sync(0xffffffff, s, 1);
+    s += __shfl_xor_sync(0xffffffff, s, 2);
+    if ((c & 15) == 0) q.s[r * (cols / 16) + c / 16] = d * (float)s;
+    if ((c & 31) == 0) q.d[r * (cols / 32) + c / 32] = d;
+}
 __global__ void __launch_bounds__(GL_NT) gl_add_norm_quant_k(float *h, const float *y, int ny, int64_t ys, const float *wpost,
-                                                          const float *wnext, QX xq, float *xout) {
-    PDL_ENTRY();
+                                                          const float *wnext, QX xq, float *xout, GlPf pf) {
+    PDL_LAUNCH();
+    gl_prefetch(pf, blockIdx.x, gridDim.x);
+    const int c0 = 4 * threadIdx.x, c1 = GL_H2 + c0;
+    const float4 wp0 = ld4(wpost + c0), wp1 = ld4(wpost + c1), wn0 = ld4(wnext + c0), wn1 = ld4(wnext + c1);
+    PDL_WAIT();
     const int64_t t = blockIdx.x;
-    float v[GL_NC], ss = 0.f;
-#pragma unroll
-    for (int i = 0; i < GL_NC; i++) {
-        const int64_t c = t * GL_HID + i * GL_NT + threadIdx.x;
-        v[i] = y[c];
-        for (int k = 1; k < ny; k++) v[i] += y[k * ys + c];
-        ss += v[i] * v[i];
-    }
-    const float r1 = rsqrtf(block_sum<GL_NT / WARP>(ss) / GL_HID + GL_POST_EPS);
-    ss = 0.f;
-#pragma unroll
-    for (int i = 0; i < GL_NC; i++) {
-        const int c = i * GL_NT + threadIdx.x;
-        v[i] = h[t * GL_HID + c] + v[i] * r1 * wpost[c];
-        h[t * GL_HID + c] = v[i];
-        ss += v[i] * v[i];
-    }
-    const float r2 = rsqrtf(block_sum<GL_NT / WARP>(ss) / GL_HID + GL_EPS);
-#pragma unroll
-    for (int i = 0; i < GL_NC; i++) {
-        const int c = i * GL_NT + threadIdx.x;
-        const float x = v[i] * r2 * wnext[c];
-        if (xout) xout[t * GL_HID + c] = x;
-        quant32(x, xq, t, GL_HID, c);
-    }
+    const float *yr = y + t * GL_HID;
+    float *hr = h + t * GL_HID;
+    float4 a0 = ld4(yr + c0), a1 = ld4(yr + c1);
+    const float4 h0 = ld4(hr + c0), h1 = ld4(hr + c1);
+    for (int k = 1; k < ny; k++) { a0 = add4(a0, ld4(yr + k * ys + c0)); a1 = add4(a1, ld4(yr + k * ys + c1)); }
+    const float r1 = rsqrtf(block_sum<GL_NT / WARP>(sq4(a0) + sq4(a1)) / GL_HID + GL_POST_EPS);
+    const float4 v0 = make_float4(h0.x + a0.x * r1 * wp0.x, h0.y + a0.y * r1 * wp0.y, h0.z + a0.z * r1 * wp0.z, h0.w + a0.w * r1 * wp0.w);
+    const float4 v1 = make_float4(h1.x + a1.x * r1 * wp1.x, h1.y + a1.y * r1 * wp1.y, h1.z + a1.z * r1 * wp1.z, h1.w + a1.w * r1 * wp1.w);
+    *(float4 *)(hr + c0) = v0;
+    *(float4 *)(hr + c1) = v1;
+    const float r2 = rsqrtf(block_sum<GL_NT / WARP>(sq4(v0) + sq4(v1)) / GL_HID + GL_EPS);
+    const float4 x0 = make_float4(v0.x * r2 * wn0.x, v0.y * r2 * wn0.y, v0.z * r2 * wn0.z, v0.w * r2 * wn0.w);
+    const float4 x1 = make_float4(v1.x * r2 * wn1.x, v1.y * r2 * wn1.y, v1.z * r2 * wn1.z, v1.w * r2 * wn1.w);
+    if (xout) { *(float4 *)(xout + t * GL_HID + c0) = x0; *(float4 *)(xout + t * GL_HID + c1) = x1; }
+    quant4(x0, xq, t, GL_HID, c0);
+    quant4(x1, xq, t, GL_HID, c1);
 }
 extern "C" void gl_add_norm_quant(float *h, const float *y, int ny, int64_t ys, const float *wpost, const float *wnext, QX xq, float *xout,
-                                  int T, cudaStream_t st) {
-    launch(gl_add_norm_quant_k, dim3(T), dim3(GL_NT), st, h, y, ny, ys, wpost, wnext, xq, xout);
+                                  int T, GlPf pf, cudaStream_t st) {
+    launch(gl_add_norm_quant_k, dim3(T), dim3(GL_NT), st, h, y, ny, ys, wpost, wnext, xq, xout, pf);
+}
+// silu(gate) * up of the FFN's [gate | up] rows, quantized for the down projection (as jade's k_quant_x(XM_SWIGLU),
+// the same arithmetic), and the down projection's prefetch
+__global__ void __launch_bounds__(256) gl_swiglu_quant_k(const float *gu, QX xq, GlPf pf) {
+    PDL_LAUNCH();
+    gl_prefetch(pf, blockIdx.y * gridDim.x + blockIdx.x, gridDim.x * gridDim.y);
+    PDL_WAIT();
+    const int r = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= GL_FF) return;   // GL_FF is a multiple of 32: whole warps exit
+    const float g = gu[(int64_t)r * 2 * GL_FF + c];
+    quant32(g / (1.f + __expf(-g)) * gu[(int64_t)r * 2 * GL_FF + GL_FF + c], xq, r, GL_FF, c);
+}
+extern "C" void gl_swiglu_quant(const float *gu, int T, QX xq, GlPf pf, cudaStream_t st) {
+    launch(gl_swiglu_quant_k, dim3((GL_FF + 255) / 256, T), dim3(256), st, gu, xq, pf);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -161,22 +209,40 @@ extern "C" void gl_add_norm_quant(float *h, const float *y, int ny, int64_t ys, 
 // is the fp32 product p * inv_freq, as transformers computes it, and its sine / cosine are taken in double. One warp,
 // 4 dimensions (two pairs) a lane.
 // ---------------------------------------------------------------------------------------------------------------
+// The rotation angles are a table [position][64] of (cos, sin), filled once at load by the same arithmetic the kernels
+// used before (the fp32 product p * inv_freq, its sine and cosine in double, rounded to float): QK prep is on the decode
+// critical path and double precision runs at 1/64 rate on this GPU (8.5 us a launch at T = 8 with sincos inline).
 __constant__ float gl_inv_freq[GL_HD / 2];
-extern "C" void gl_set_rope(double theta) {
+__device__ float2 *gl_rope_tab;
+__global__ void gl_rope_fill_k(float2 *tab, int n) {
+    const int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    if (i >= (int64_t)n * (GL_HD / 2)) return;
+    const int p = (int)(i / (GL_HD / 2)), j = (int)(i % (GL_HD / 2));
+    double sn, cs;
+    sincos((double)__fmul_rn((float)p, gl_inv_freq[j]), &sn, &cs);
+    tab[i] = make_float2((float)cs, (float)sn);
+}
+extern "C" void gl_set_rope(double theta, int npos) {
     float f[GL_HD / 2];
     for (int i = 0; i < GL_HD / 2; i++) f[i] = 1.0f / powf((float)theta, (float)(2 * i) / (float)GL_HD);
     cudaMemcpyToSymbol(gl_inv_freq, f, sizeof f);
+    float2 *tab;
+    cudaMalloc((void **)&tab, (size_t)npos * (GL_HD / 2) * sizeof(float2));
+    gl_rope_fill_k<<<(unsigned)(((int64_t)npos * (GL_HD / 2) + 255) / 256), 256>>>(tab, npos);
+    cudaMemcpyToSymbol(gl_rope_tab, &tab, sizeof tab);
+    cudaDeviceSynchronize();
 }
 __device__ __forceinline__ void gl_rot(float &x, float &y, int p, int i) {
-    double s, c;
-    sincos((double)__fmul_rn((float)p, gl_inv_freq[i]), &s, &c);
-    const float cf = (float)c, sf = (float)s, a = x, b = y;
-    x = a * cf - b * sf;
-    y = a * sf + b * cf;
+    const float2 cs = gl_rope_tab[(int64_t)p * (GL_HD / 2) + i];
+    const float a = x, b = y;
+    x = a * cs.x - b * cs.y;
+    y = a * cs.y + b * cs.x;
 }
 __global__ void __launch_bounds__(32) gl_qk_prep_k(const float *qkvg, const float *q_norm, const float *k_norm, const int *pos, int rope,
-                                                  __half *Kc, __half *Vc, int ring, __half *qh) {
-    PDL_ENTRY();
+                                                  __half *Kc, __half *Vc, int ring, __half *qh, GlPf pf) {
+    PDL_LAUNCH();
+    gl_prefetch(pf, blockIdx.x * gridDim.y + blockIdx.y, gridDim.x * gridDim.y);
+    PDL_WAIT();
     const int t = blockIdx.x, hd = blockIdx.y, lane = threadIdx.x, p = *pos + t;
     const float *src = qkvg + (int64_t)t * GL_QKVG + (hd < GL_NH ? hd * GL_HD : GL_QD + (hd - GL_NH) * GL_HD);
     float4 v = ((const float4 *)src)[lane];
@@ -198,9 +264,9 @@ __global__ void __launch_bounds__(32) gl_qk_prep_k(const float *qkvg, const floa
     *(uint2 *)(Vc + row + 4 * lane) = make_uint2(*(uint32_t *)&lo, *(uint32_t *)&hi);
 }
 extern "C" void gl_qk_prep(const float *qkvg, const float *q_norm, const float *k_norm, const int *pos, int rope, void *Kc, void *Vc,
-                           int ring, void *qh, int T, cudaStream_t st) {
+                           int ring, void *qh, int T, GlPf pf, cudaStream_t st) {
     launch(gl_qk_prep_k, dim3(T, GL_NH + GL_NKV), dim3(32), st, qkvg, q_norm, k_norm, pos, rope, (__half *)Kc, (__half *)Vc, ring,
-           (__half *)qh);
+           (__half *)qh, pf);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -228,9 +294,11 @@ __device__ __forceinline__ uint32_t pack_h2(float a, float b) {
     return *(uint32_t *)&h;
 }
 __global__ void __launch_bounds__(256) gl_attn_k(const __half *q, const __half *Kc, const __half *Vc, int ring, const int *pos, int local,
-                                                int tps, float *part, int T) {
+                                                int tps, float *part, int T, GlPf pf) {
     __shared__ __align__(16) __half Ks[AT_KT * AT_LD], Vs[AT_KT * AT_LD];
-    PDL_ENTRY();
+    PDL_LAUNCH();
+    gl_prefetch(pf, (blockIdx.z * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x, gridDim.x * gridDim.y * gridDim.z);
+    PDL_WAIT();
     const int s = blockIdx.x, gkv = blockIdx.y, nw = blockDim.x / WARP;
     const int w = threadIdx.x / WARP, lane = threadIdx.x % WARP, g = lane >> 2, tq = lane & 3;
     const int t0 = blockIdx.z * nw, tlast = min(T, t0 + nw) - 1;   // (warps past T only help stage the tiles)
@@ -340,38 +408,42 @@ __global__ void __launch_bounds__(256) gl_attn_k(const __half *q, const __half *
         if (tq == 0) { o[GL_HD] = mrow[r]; o[GL_HD + 1] = lrow[r]; }
     }
 }
-// combine the splits of (row t, head h), times sigmoid(gate), quantized for o_proj (and in fp32 to out if set)
+// combine the splits of (row t, head h), times sigmoid(gate), quantized for o_proj (and in fp32 to out if set). The
+// splits' maxima and sums are loaded for all splits at once (unrolled), then their outputs: two round trips.
 __global__ void __launch_bounds__(128) gl_merge_k(const float *part, int NS, int T, const float *qkvg, QX xq, float *out) {
     PDL_ENTRY();
     const int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+    const float gate = qkvg[(int64_t)t * GL_QKVG + GL_GOFF + h * GL_HD + d];
+    const float *pt = part + ((int64_t)t * GL_NH + h) * (GL_HD + 2);
+    const int64_t ss = (int64_t)T * GL_NH * (GL_HD + 2);   // split stride
     float M = -INFINITY;
+#pragma unroll 8
     for (int s = 0; s < NS; s++) {
-        const float *o = part + (((int64_t)s * T + t) * GL_NH + h) * (GL_HD + 2);
-        if (o[GL_HD + 1] > 0.f) M = fmaxf(M, o[GL_HD]);
+        const float2 ml = *(const float2 *)(pt + s * ss + GL_HD);
+        if (ml.y > 0.f) M = fmaxf(M, ml.x);
     }
     float num = 0.f, den = 0.f;
+#pragma unroll 8
     for (int s = 0; s < NS; s++) {
-        const float *o = part + (((int64_t)s * T + t) * GL_NH + h) * (GL_HD + 2);
-        const float l = o[GL_HD + 1];
-        if (l > 0.f) {
-            const float wgt = exp2f(o[GL_HD] - M) * l;
-            num += wgt * o[d];
+        const float2 ml = *(const float2 *)(pt + s * ss + GL_HD);
+        const float o = pt[s * ss + d];
+        if (ml.y > 0.f) {
+            const float wgt = exp2f(ml.x - M) * ml.y;
+            num += wgt * o;
             den += wgt;
         }
     }
-    const float gate = qkvg[(int64_t)t * GL_QKVG + GL_GOFF + h * GL_HD + d];
     const float v = num / den / (1.f + __expf(-gate));
     if (out) out[(int64_t)t * GL_QD + h * GL_HD + d] = v;
     quant32(v, xq, t, GL_QD, h * GL_HD + d);
 }
-// rows of a launch: up to 8 rows (warps) a block
 // tps: 32-key tiles per split (a split group's size; nsplit groups from the block's first one must cover its keys)
 extern "C" void gl_attention(const void *qh, const void *Kc, const void *Vc, int ring, const int *pos, int local, int nsplit, int tps,
-                             float *part, const float *qkvg, QX xq, float *out, int T, cudaStream_t st) {
+                             float *part, const float *qkvg, QX xq, float *out, int T, GlPf pf, cudaStream_t st) {
     // 8 warps a block whatever T: a narrow window's block would otherwise stage every K/V tile with one or two warps
     const int nw = 8;
     launch(gl_attn_k, dim3(nsplit, GL_NKV, (T + nw - 1) / nw), dim3(nw * WARP), st, (const __half *)qh, (const __half *)Kc,
-           (const __half *)Vc, ring, pos, local, tps, part, T);
+           (const __half *)Vc, ring, pos, local, tps, part, T, pf);
     launch(gl_merge_k, dim3(T, GL_NH), dim3(GL_HD), st, (const float *)part, nsplit, T, qkvg, xq, out);
 }
 // Reference attention for A/B checks (GLIMMER_ATT_REF=1): one warp per (row, head), keys one at a time in fp32 with
@@ -489,27 +561,23 @@ __global__ void __launch_bounds__(GL_NT) gd_tap_k(const float *h, QX taps, int k
 }
 extern "C" void gd_tap(const float *h, int T, QX taps, int k, cudaStream_t st) { launch(gd_tap_k, dim3(T), dim3(GL_NT), st, h, taps, k); }
 // v = sum of nx partials of x (xs floats apart; a GEMV's K slices, in order); res = v if set; out = rms(v) * w (eps
-// 1e-5) in fp32 if set and as int8 into xq. One block per row.
+// 1e-5) in fp32 if set and as int8 into xq. One block per row, the row kernels' float4 layout (gl_add_norm_quant_k).
 __global__ void __launch_bounds__(GL_NT) gd_rms_k(const float *x, int nx, int64_t xs, float *res, const float *w, float *out, QX xq) {
-    PDL_ENTRY();
+    PDL_LAUNCH();
+    const int c0 = 4 * threadIdx.x, c1 = GL_H2 + c0;
+    const float4 w0 = ld4(w + c0), w1 = ld4(w + c1);
+    PDL_WAIT();
     const int64_t t = blockIdx.x;
-    float v[GL_NC], ss = 0.f;
-#pragma unroll
-    for (int i = 0; i < GL_NC; i++) {
-        const int64_t c = t * GL_HID + i * GL_NT + threadIdx.x;
-        v[i] = x[c];
-        for (int k = 1; k < nx; k++) v[i] += x[k * xs + c];
-        ss += v[i] * v[i];
-    }
-    const float r = rsqrtf(block_sum<GL_NT / WARP>(ss) / GL_HID + GL_EPS);
-#pragma unroll
-    for (int i = 0; i < GL_NC; i++) {
-        const int c = i * GL_NT + threadIdx.x;
-        if (res) res[t * GL_HID + c] = v[i];
-        const float y = v[i] * r * w[c];
-        if (out) out[t * GL_HID + c] = y;
-        quant32(y, xq, t, GL_HID, c);
-    }
+    const float *xr = x + t * GL_HID;
+    float4 a0 = ld4(xr + c0), a1 = ld4(xr + c1);
+    for (int k = 1; k < nx; k++) { a0 = add4(a0, ld4(xr + k * xs + c0)); a1 = add4(a1, ld4(xr + k * xs + c1)); }
+    const float r = rsqrtf(block_sum<GL_NT / WARP>(sq4(a0) + sq4(a1)) / GL_HID + GL_EPS);
+    if (res) { *(float4 *)(res + t * GL_HID + c0) = a0; *(float4 *)(res + t * GL_HID + c1) = a1; }
+    const float4 y0 = make_float4(a0.x * r * w0.x, a0.y * r * w0.y, a0.z * r * w0.z, a0.w * r * w0.w);
+    const float4 y1 = make_float4(a1.x * r * w1.x, a1.y * r * w1.y, a1.z * r * w1.z, a1.w * r * w1.w);
+    if (out) { *(float4 *)(out + t * GL_HID + c0) = y0; *(float4 *)(out + t * GL_HID + c1) = y1; }
+    quant4(y0, xq, t, GL_HID, c0);
+    quant4(y1, xq, t, GL_HID, c1);
 }
 extern "C" void gd_rms(const float *x, int nx, int64_t xs, float *res, const float *w, float *out, QX xq, int T, cudaStream_t st) {
     launch(gd_rms_k, dim3(T), dim3(GL_NT), st, x, nx, xs, res, w, out, xq);
@@ -517,18 +585,26 @@ extern "C" void gd_rms(const float *x, int nx, int64_t xs, float *res, const flo
 // The grouped dynamic conv over a block's rows (2 taps, groups of 16 channels; row r % 16 is the in-block position):
 //   out[r, c] = (base[side, 0, c] + d[r, side, 0, g]) x[r, c] + [r % 16 >= 1] (base[side, 1, c] + d[r, side, 1, g]) x[r - 1, c]
 // d: the kernel projection of the sub-block's normed input, [row][side][tap][group] (1664). Input side (0) here; the
-// output side (1) is gd_conv_rms.
+// output side (1) is gd_conv_rms. The row kernels' float4 layout: a thread's 4 columns share one group.
+__device__ __forceinline__ float4 gd_conv4(const float *base, const float *dr, int side, int c, float4 x, float4 xp, bool prev) {
+    const float4 b0 = ld4(base + 2 * side * GL_HID + c), b1 = ld4(base + (2 * side + 1) * GL_HID + c);
+    const float d0 = dr[2 * side * GD_GROUPS + c / 16], d1 = dr[(2 * side + 1) * GD_GROUPS + c / 16];
+    float4 a = make_float4((b0.x + d0) * x.x, (b0.y + d0) * x.y, (b0.z + d0) * x.z, (b0.w + d0) * x.w);
+    if (prev) { a.x += (b1.x + d1) * xp.x; a.y += (b1.y + d1) * xp.y; a.z += (b1.z + d1) * xp.z; a.w += (b1.w + d1) * xp.w; }
+    return a;
+}
 __global__ void __launch_bounds__(GL_NT) gd_conv_k(const float *x, const float *d, const float *base, float *out, QX xq) {
     PDL_ENTRY();
     const int64_t r = blockIdx.x;
-#pragma unroll
-    for (int i = 0; i < GL_NC; i++) {
-        const int c = i * GL_NT + threadIdx.x, g = c / 16;
-        float a = (base[c] + d[r * GD_CONVW + g]) * x[r * GL_HID + c];
-        if (r % GD_BLOCK) a += (base[GL_HID + c] + d[r * GD_CONVW + GD_GROUPS + g]) * x[(r - 1) * GL_HID + c];
-        out[r * GL_HID + c] = a;
-        quant32(a, xq, r, GL_HID, c);
-    }
+    const bool prev = r % GD_BLOCK;
+    const int c0 = 4 * threadIdx.x, c1 = GL_H2 + c0;
+    const float4 x0 = ld4(x + r * GL_HID + c0), x1 = ld4(x + r * GL_HID + c1);
+    const float4 p0 = prev ? ld4(x + (r - 1) * GL_HID + c0) : x0, p1 = prev ? ld4(x + (r - 1) * GL_HID + c1) : x1;
+    const float4 a0 = gd_conv4(base, d + r * GD_CONVW, 0, c0, x0, p0, prev), a1 = gd_conv4(base, d + r * GD_CONVW, 0, c1, x1, p1, prev);
+    *(float4 *)(out + r * GL_HID + c0) = a0;
+    *(float4 *)(out + r * GL_HID + c1) = a1;
+    quant4(a0, xq, r, GL_HID, c0);
+    quant4(a1, xq, r, GL_HID, c1);
 }
 extern "C" void gd_conv(const float *x, const float *d, const float *base, float *out, QX xq, int T, cudaStream_t st) {
     launch(gd_conv_k, dim3(T), dim3(GL_NT), st, x, d, base, out, xq);
@@ -537,32 +613,29 @@ extern "C" void gd_conv(const float *x, const float *d, const float *base, float
 //   v = res + conv_1(x); res = v; out = rms(v) * w (fp32 if set, int8 into xq)
 __global__ void __launch_bounds__(GL_NT) gd_conv_rms_k(const float *x, int nx, int64_t xs, const float *d, const float *base, float *res,
                                                       const float *w, float *out, QX xq) {
-    PDL_ENTRY();
+    PDL_LAUNCH();
+    const int c0 = 4 * threadIdx.x, c1 = GL_H2 + c0;
+    const float4 w0 = ld4(w + c0), w1 = ld4(w + c1);
+    PDL_WAIT();
     const int64_t r = blockIdx.x;
-    float v[GL_NC], ss = 0.f;
-#pragma unroll
-    for (int i = 0; i < GL_NC; i++) {
-        const int c = i * GL_NT + threadIdx.x, g = c / 16;
-        float xc = x[r * GL_HID + c];
-        for (int k = 1; k < nx; k++) xc += x[k * xs + r * GL_HID + c];
-        float a = (base[2 * GL_HID + c] + d[r * GD_CONVW + 2 * GD_GROUPS + g]) * xc;
-        if (r % GD_BLOCK) {
-            float xp = x[(r - 1) * GL_HID + c];
-            for (int k = 1; k < nx; k++) xp += x[k * xs + (r - 1) * GL_HID + c];
-            a += (base[3 * GL_HID + c] + d[r * GD_CONVW + 3 * GD_GROUPS + g]) * xp;
-        }
-        v[i] = res[r * GL_HID + c] + a;
-        ss += v[i] * v[i];
+    const bool prev = r % GD_BLOCK;
+    float4 x0 = ld4(x + r * GL_HID + c0), x1 = ld4(x + r * GL_HID + c1), p0 = x0, p1 = x1;
+    if (prev) { p0 = ld4(x + (r - 1) * GL_HID + c0); p1 = ld4(x + (r - 1) * GL_HID + c1); }
+    for (int k = 1; k < nx; k++) {
+        x0 = add4(x0, ld4(x + k * xs + r * GL_HID + c0));
+        x1 = add4(x1, ld4(x + k * xs + r * GL_HID + c1));
+        if (prev) { p0 = add4(p0, ld4(x + k * xs + (r - 1) * GL_HID + c0)); p1 = add4(p1, ld4(x + k * xs + (r - 1) * GL_HID + c1)); }
     }
-    const float rr = rsqrtf(block_sum<GL_NT / WARP>(ss) / GL_HID + GL_EPS);
-#pragma unroll
-    for (int i = 0; i < GL_NC; i++) {
-        const int c = i * GL_NT + threadIdx.x;
-        res[r * GL_HID + c] = v[i];
-        const float y = v[i] * rr * w[c];
-        if (out) out[r * GL_HID + c] = y;
-        quant32(y, xq, r, GL_HID, c);
-    }
+    const float4 v0 = add4(ld4(res + r * GL_HID + c0), gd_conv4(base, d + r * GD_CONVW, 1, c0, x0, p0, prev));
+    const float4 v1 = add4(ld4(res + r * GL_HID + c1), gd_conv4(base, d + r * GD_CONVW, 1, c1, x1, p1, prev));
+    *(float4 *)(res + r * GL_HID + c0) = v0;
+    *(float4 *)(res + r * GL_HID + c1) = v1;
+    const float rr = rsqrtf(block_sum<GL_NT / WARP>(sq4(v0) + sq4(v1)) / GL_HID + GL_EPS);
+    const float4 y0 = make_float4(v0.x * rr * w0.x, v0.y * rr * w0.y, v0.z * rr * w0.z, v0.w * rr * w0.w);
+    const float4 y1 = make_float4(v1.x * rr * w1.x, v1.y * rr * w1.y, v1.z * rr * w1.z, v1.w * rr * w1.w);
+    if (out) { *(float4 *)(out + r * GL_HID + c0) = y0; *(float4 *)(out + r * GL_HID + c1) = y1; }
+    quant4(y0, xq, r, GL_HID, c0);
+    quant4(y1, xq, r, GL_HID, c1);
 }
 extern "C" void gd_conv_rms(const float *x, int nx, int64_t xs, const float *d, const float *base, float *res, const float *w, float *out,
                             QX xq, int T, cudaStream_t st) {

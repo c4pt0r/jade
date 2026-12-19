@@ -16,6 +16,7 @@
 //   logits = 20 tanh(lm_head(rms(h) * w_out) * 0.19611613 / 20)
 #pragma once
 #include <stdint.h>
+#include <stdlib.h>
 
 #include "gguf.h"
 #include "kernels.h"
@@ -40,9 +41,11 @@
 #define GL_LOGIT_MUL 0.19611613513818404f
 #define GL_SOFTCAP 20.0f
 // decode attention splits (glimmer_kernels.cu gl_attn_k): groups of GL_ATT_TPS_* 32-key tiles at absolute positions
-#define GL_ATT_TPS_LOCAL 4    // 128 keys a split: a local layer's window (<= GL_WIN + 15 keys, 67 tiles) takes <= 18
-#define GL_ATT_SPLIT_LOCAL 18
+#define GL_ATT_TPS_LOCAL 2    // 64 keys a split: a local layer's window (<= GL_WIN + 15 keys, 67 tiles) takes <= 35
+#define GL_ATT_SPLIT_LOCAL 35
 #define GL_ATT_TPS_GLOBAL 8   // 256 keys a split; a window graph launches enough for its context bucket
+// (measured, T = 1 / 8 / 16 ms: local 4 tiles a split 10.42 / 11.52 / 12.95, 2: 10.21 / 11.32 / 12.91, 1: 10.27 / 11.57 /
+// 13.25 at 363 tokens; global 4 tiles is 0.15 ms faster there but 0.2 - 0.35 ms slower at 16K)
 #define GL_CTX_BUCKET 4096    // window graphs are captured per (width, context rounded up to this)
 #define GL_PF_CHUNK 4096  // default prefill chunk (GLIMMER_PF_CHUNK)
 
@@ -65,21 +68,28 @@
 #define GD_KV (2 * GD_NKV * GL_HD)                     // 2048: [k | v] of one layer
 #define GD_NS 16          // key splits of a draft's attention
 
+// a byte range for the small kernels between two GEMVs to prefetch into L2 (gl_prefetch, glimmer_kernels.cu)
+typedef struct {
+    const void *p;
+    int64_t n;
+} GlPf;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 // glimmer_kernels.cu
-void gl_set_rope(double theta);
+void gl_set_rope(double theta, int npos);   // (positions 0 .. npos - 1)
 void gl_embed(const uint8_t *table, const int *tokens, const int *pos, float *h, int T, cudaStream_t st);
 void gl_norm_quant(const float *h, const float *w, float eps, QX xq, float *xout, int T, cudaStream_t st);
 void gl_add_norm_quant(float *h, const float *y, int ny, int64_t ys, const float *wpost, const float *wnext, QX xq, float *xout, int T,
-                       cudaStream_t st);
+                       GlPf pf, cudaStream_t st);
+void gl_swiglu_quant(const float *gu, int T, QX xq, GlPf pf, cudaStream_t st);
 // glimmer_gemv.cu
 int gl_gemv(QW W, QX xq, int T, float *y, int64_t ldy, int64_t ys, cudaStream_t st);
 void gl_qk_prep(const float *qkvg, const float *q_norm, const float *k_norm, const int *pos, int rope, void *Kc, void *Vc, int ring,
-                void *qh, int T, cudaStream_t st);
+                void *qh, int T, GlPf pf, cudaStream_t st);
 void gl_attention(const void *qh, const void *Kc, const void *Vc, int ring, const int *pos, int local, int nsplit, int tps, float *part,
-                  const float *qkvg, QX xq, float *out, int T, cudaStream_t st);
+                  const float *qkvg, QX xq, float *out, int T, GlPf pf, cudaStream_t st);
 void gl_attention_ref(const void *qh, const void *Kc, const void *Vc, int ring, const int *pos, int local, float *part,
                       const float *qkvg, QX xq, float *out, int T, cudaStream_t st);
 void gl_softcap(float *logits, int64_t n, cudaStream_t st);
@@ -169,6 +179,7 @@ void gl_pol_init(Policy *p);
 void gl_verify(GModel *m, const int *win, int T, int *out);
 int gl_prefill_run(GModel *m, int p0, int p1);
 int gl_pass(GModel *m, GSpec *sp, int tok, int kmax, int *acc, int *next);
+void glimmer_serve(GModel *m);
 #endif
 int glimmer_main(int argc, char **argv);
 // glimmer_draft.c

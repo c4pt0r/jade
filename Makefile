@@ -10,7 +10,7 @@ NVFLAGS = -O3 -arch=sm_120 -std=c++17 --use_fast_math -lineinfo
 PYTHON ?= $(shell [ -x .venv/bin/python ] && echo .venv/bin/python || echo python3)
 
 B = build
-HOST = main model forward image prefill drafter policy serve prof tools glimmer glimmer_draft
+HOST = main model forward image prefill drafter policy serve prof tools glimmer glimmer_draft glimmer_serve
 LIBS = gguf requant safet
 CUDA_SRC = kernels prefill_kernels drafter_kernels glimmer_kernels glimmer_gemv
 OBJ = $(HOST:%=$(B)/%.o) $(LIBS:%=$(B)/%.o) $(CUDA_SRC:%=$(B)/%.o)
