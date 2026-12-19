@@ -41,4 +41,6 @@ double gguf_float(const GGUF *g, const char *key, double def);
 int64_t gguf_ints(const GGUF *g, const char *key, int64_t *out, int64_t max);
 // string array element i (not NUL-terminated): returns its length and sets *s
 uint64_t gguf_str_at(const GGUF *g, const char *key, uint64_t i, const char **s);
+// a string value (not NUL-terminated): returns its length and sets *s; 0 if missing
+uint64_t gguf_str(const GGUF *g, const char *key, const char **s);
 size_t ggml_row_bytes(int type, int64_t cols);

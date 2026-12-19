@@ -151,3 +151,10 @@ uint64_t gguf_str_at(const GGUF *g, const char *key, uint64_t i, const char **s)
     *s = (const char *)p + 8;
     return *(const uint64_t *)p;
 }
+
+uint64_t gguf_str(const GGUF *g, const char *key, const char **s) {
+    const GValue *v = find(g, key);
+    if (!v || v->type != 8) return 0;
+    *s = (const char *)v->p + 8;
+    return *(const uint64_t *)v->p;
+}
