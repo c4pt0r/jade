@@ -158,6 +158,18 @@ static QX qx_rows(QX x, int64_t r0, int cols) {
     QX r = {x.q + r0 * cols, x.d + r0 * (cols / 32), x.s + r0 * (cols / 16)};
     return r;
 }
+// GLIMMER_PROF=1: the decode loop runs uncaptured and every kernel group is timed with events (GPU time, summed by
+// group; the PDL overlap between kernels is lost, so the total is above the graph's step time)
+static int gprof;
+static const char *gp_name[16];
+static double gp_ms[16];
+static cudaEvent_t gp_ev[2];
+#define GP(name, stmt) do { if (!gprof) { stmt; break; } \
+    if (!gp_ev[0]) { cudaEventCreate(&gp_ev[0]); cudaEventCreate(&gp_ev[1]); } \
+    cudaEventRecord(gp_ev[0], m->st); stmt; cudaEventRecord(gp_ev[1], m->st); cudaEventSynchronize(gp_ev[1]); \
+    float ms_; cudaEventElapsedTime(&ms_, gp_ev[0], gp_ev[1]); int k_ = 0; \
+    while (k_ < 15 && gp_name[k_] && strcmp(gp_name[k_], name)) k_++; \
+    gp_name[k_] = name; gp_ms[k_] += ms_; } while (0)
 static float *hdump;   // GLIMMER_RESID_OUT: the residual after the embedding and every layer, [GL_NL + 1][rows][GL_HID]
 static int hdump_rows, hdump_r0;
 static void after_layer(GModel *m, int l, int T) {   // l = 0: the embedding; l: the output of layer l - 1
@@ -172,28 +184,28 @@ static void after_layer(GModel *m, int l, int T) {   // l = 0: the embedding; l:
 static void gl_forward(GModel *m, int T, int pf) {
     cudaStream_t st = m->st;
     if (att_ref < 0) att_ref = env_int("GLIMMER_ATT_REF", 0);
-    gl_embed(m->embed, m->tokens, m->pos, m->h, T, st);
+    GP("embed+norm", gl_embed(m->embed, m->tokens, m->pos, m->h, T, st));
     after_layer(m, 0, T);
-    gl_norm_quant(m->h, m->L[0].attn_norm, GL_EPS, m->xq, NULL, T, st);
+    GP("embed+norm", gl_norm_quant(m->h, m->L[0].attn_norm, GL_EPS, m->xq, NULL, T, st));
     for (int l = 0; l < GL_NL; l++) {
         GLayer *L = &m->L[l];
-        gl_mm(m, L->wqkvg, T, m->xq, m->qkvg, GL_QKVG, pf);
-        gl_qk_prep(m->qkvg, L->q_norm, L->k_norm, m->pos, L->local, L->K, L->V, L->ring, m->qh, T, st);
+        GP("qkvg", gl_mm(m, L->wqkvg, T, m->xq, m->qkvg, GL_QKVG, pf));
+        GP("qk_prep", gl_qk_prep(m->qkvg, L->q_norm, L->k_norm, m->pos, L->local, L->K, L->V, L->ring, m->qh, T, st));
         // decode: split the keys (a local layer has at most GL_WIN + T - 1 of them); prefill: the chunk's rows fill the GPU
-        int ns = pf ? 1 : L->local ? 16 : GL_ATT_SPLIT;
-        if (att_ref) gl_attention_ref(m->qh, L->K, L->V, L->ring, m->pos, L->local, m->part, m->qkvg, m->xq, NULL, T, st);
-        else gl_attention(m->qh, L->K, L->V, L->ring, m->pos, L->local, ns, m->part, m->qkvg, m->xq, NULL, T, st);
-        gl_mm(m, L->wo, T, m->xq, m->y, GL_HID, pf);
-        gl_add_norm_quant(m->h, m->y, L->post_attn_norm, L->ffn_norm, m->xq, NULL, T, st);
+        int ns = pf ? 1 : L->local ? GL_ATT_SPLIT_LOCAL : GL_ATT_SPLIT;
+        if (att_ref) GP("attention", gl_attention_ref(m->qh, L->K, L->V, L->ring, m->pos, L->local, m->part, m->qkvg, m->xq, NULL, T, st));
+        else GP(L->local ? "attn_local" : "attn_global", gl_attention(m->qh, L->K, L->V, L->ring, m->pos, L->local, ns, m->part, m->qkvg, m->xq, NULL, T, st));
+        GP("o_proj", gl_mm(m, L->wo, T, m->xq, m->y, GL_HID, pf));
+        GP("norms", gl_add_norm_quant(m->h, m->y, L->post_attn_norm, L->ffn_norm, m->xq, NULL, T, st));
         if (pf) {   // gate/up with silu(gate) * up quantized in the epilogue, then down
             if (!k_pf_gemm_swiglu(L->wgu, T, NULL, NULL, 0, NULL, m->xq, m->hq, 0, st)) { fprintf(stderr, "prefill swiglu gemm\n"); exit(1); }
             gl_mm(m, L->wdown, T, m->hq, m->y, GL_HID, 1);
         } else {
-            gl_mm(m, L->wgu, T, m->xq, m->gu, 2 * GL_FF, 0);
-            k_quant_x(m->gu, 2 * GL_FF, XM_SWIGLU, T, GL_FF, m->xq, st);
-            gl_mm(m, L->wdown, T, m->xq, m->y, GL_HID, 0);
+            GP("gate_up", gl_mm(m, L->wgu, T, m->xq, m->gu, 2 * GL_FF, 0));
+            GP("swiglu_q", k_quant_x(m->gu, 2 * GL_FF, XM_SWIGLU, T, GL_FF, m->xq, st));
+            GP("down", gl_mm(m, L->wdown, T, m->xq, m->y, GL_HID, 0));
         }
-        gl_add_norm_quant(m->h, m->y, L->post_ffn_norm, l + 1 < GL_NL ? m->L[l + 1].attn_norm : m->out_norm, m->xq, NULL, T, st);
+        GP("norms", gl_add_norm_quant(m->h, m->y, L->post_ffn_norm, l + 1 < GL_NL ? m->L[l + 1].attn_norm : m->out_norm, m->xq, NULL, T, st));
         after_layer(m, l + 1, T);
     }
 }
@@ -201,9 +213,8 @@ static void gl_forward(GModel *m, int T, int pf) {
 static void gl_head(GModel *m, int r0, int n) {
     QX x = qx_rows(m->xq, r0, GL_HID);
     GemvOpt ep = {1};
-    k_gemv(m->lm_head, m->plan[n], 1, n, XM_NONE, NULL, 0, x, m->logits, GL_VOCAB, 0, ep, m->st);
-    gl_softcap(m->logits, (int64_t)n * GL_VOCAB, m->st);
-    k_argmax(m->logits, GL_VOCAB, m->out_tok, n, m->st);
+    GP("lm_head", k_gemv(m->lm_head, m->plan[n], 1, n, XM_NONE, NULL, 0, x, m->logits, GL_VOCAB, 0, ep, m->st));
+    GP("softcap+argmax", gl_softcap(m->logits, (int64_t)n * GL_VOCAB, m->st); k_argmax(m->logits, GL_VOCAB, m->out_tok, n, m->st));
 }
 
 // the residual norms of a forward (GLIMMER_RNORM_OUT): device [GL_NL + 1][R], gathered into host [GL_NL + 1][np]
@@ -429,7 +440,7 @@ int glimmer_main(int argc, char **argv) {
     FILE *ids_out = getenv("GLIMMER_IDS_OUT") ? fopen(getenv("GLIMMER_IDS_OUT"), "w") : NULL;
     if (ids_out) for (int i = 0; i < np; i++) fprintf(ids_out, i ? ",%d" : "%d", prompt[i]);
     cudaGraphExec_t graph = NULL;
-    {
+    if (!env_int("GLIMMER_PROF", 0)) {
         cudaGraph_t g;
         CK(cudaStreamBeginCapture(m->st, cudaStreamCaptureModeThreadLocal));
         gl_forward(m, 1, 0);
@@ -447,7 +458,13 @@ int glimmer_main(int argc, char **argv) {
         fflush(stdout);
         if (ids_out) fprintf(ids_out, ",%d", tok);
         CK(cudaMemcpyAsync(m->tokens + m->host_pos, &tok, 4, cudaMemcpyHostToDevice, m->st));
-        CK(cudaGraphLaunch(graph, m->st));
+        if (graph) CK(cudaGraphLaunch(graph, m->st));
+        else {
+            gprof = ndec > 0;   // (the first step is warm-up)
+            gl_forward(m, 1, 0);
+            gl_head(m, 0, 1);
+            gl_add_int(m->pos, 1, m->st);
+        }
         m->host_pos++;
         CK(cudaMemcpyAsync(&tok, m->out_tok, 4, cudaMemcpyDeviceToHost, m->st));
         CK(cudaStreamSynchronize(m->st));
@@ -458,5 +475,12 @@ int glimmer_main(int argc, char **argv) {
     printf("\n");
     fprintf(stderr, "[prefill %d tok %.3f s = %.0f tok/s | decode %d tok %.3f s = %.1f tok/s]\n", np, t1 - t0, np / (t1 - t0), ndec - 1,
             t3 - t2, ndec > 1 ? (ndec - 1) / (t3 - t2) : 0.0);
+    if (!graph && ndec > 1) {
+        double tot = 0;
+        for (int k = 0; k < 16 && gp_name[k]; k++) tot += gp_ms[k];
+        fprintf(stderr, "per decode step (GPU time, events, %d steps): %.3f ms\n", ndec - 1, tot / (ndec - 1));
+        for (int k = 0; k < 16 && gp_name[k]; k++)
+            fprintf(stderr, "  %-15s %8.1f us  %5.1f%%\n", gp_name[k], 1000 * gp_ms[k] / (ndec - 1), 100 * gp_ms[k] / tot);
+    }
     return 0;
 }

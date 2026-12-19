@@ -39,7 +39,8 @@
 #define GL_POST_EPS 1e-8f
 #define GL_LOGIT_MUL 0.19611613513818404f
 #define GL_SOFTCAP 20.0f
-#define GL_ATT_SPLIT 64   // most key splits of a decode attention launch (grid x); the split size is set on the device
+#define GL_ATT_SPLIT 256  // key splits of a decode attention launch on a global layer (grid x; their size is set on the device)
+#define GL_ATT_SPLIT_LOCAL 64   // on a local layer (at most GL_WIN + 15 keys: one or two 32-key tiles a split)
 #define GL_PF_CHUNK 4096  // default prefill chunk (GLIMMER_PF_CHUNK)
 
 #ifdef __cplusplus

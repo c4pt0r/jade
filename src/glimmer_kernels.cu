@@ -32,18 +32,20 @@ __device__ __forceinline__ float warp_max(float v) {
     for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, o));
     return v;
 }
-// sum over a block of 256 threads, in a fixed order; every thread gets the result
-__device__ float block_sum256(float v) {
-    __shared__ float tmp[8];
+// sum over a block of NW warps, in a fixed order; every thread gets the result
+template <int NW>
+__device__ float block_sum(float v) {
+    __shared__ float tmp[NW];
     v = warp_sum(v);
     __syncthreads();
     if (threadIdx.x % WARP == 0) tmp[threadIdx.x / WARP] = v;
     __syncthreads();
     float s = 0.f;
 #pragma unroll
-    for (int i = 0; i < 8; i++) s += tmp[i];
+    for (int i = 0; i < NW; i++) s += tmp[i];
     return s;
 }
+#define block_sum256 block_sum<8>
 // one value per lane into the int8 activation format QX (as kernels.cu's quant32): the warp holds 32 consecutive
 // columns c0..c0+31 of row r (c = c0 + lane)
 __device__ __forceinline__ void quant32(float v, QX q, int64_t r, int cols, int c) {
@@ -61,6 +63,11 @@ __device__ __forceinline__ void quant32(float v, QX q, int64_t r, int cols, int 
 // i takes column i of every 256-column super-block.
 // ---------------------------------------------------------------------------------------------------------------
 #define GL_NCOL (GL_HID / 256)   // 26 columns per thread
+// The row kernels between matmuls (norms + quantization): a block of GL_NT threads per row, GL_NC columns a thread
+// (columns i * GL_NT + thread, so each warp holds 32 consecutive ones for quant32). At decode a window has 1..16 rows,
+// so the block is the whole kernel: 26 warps instead of 8 took a step's 104 norm launches from 2.67 to 1.16 ms.
+#define GL_NT 832
+#define GL_NC (GL_HID / GL_NT)   // 8
 __device__ __forceinline__ float deq_q4k(const uint8_t *row, int c) {   // element c of a Q4_K row
     const uint8_t *b = row + (c / 256) * 144;
     const int j = c % 256, j64 = j / 64, hi = (j / 32) & 1, is = 2 * j64 + hi;
@@ -88,47 +95,47 @@ extern "C" void gl_embed(const uint8_t *table, const int *tokens, const int *pos
 
 // x = rms(h) * w (eps), quantized for the next matmul (and in fp32 to xout if set). The weight already holds Gemma's
 // 1 + w (folded at GGUF conversion); the final norm's is plain, so every norm here is the same x / rms * w.
-__global__ void __launch_bounds__(256) gl_norm_quant_k(const float *h, const float *w, float eps, QX xq, float *xout) {
+__global__ void __launch_bounds__(GL_NT) gl_norm_quant_k(const float *h, const float *w, float eps, QX xq, float *xout) {
     PDL_ENTRY();
     const int64_t t = blockIdx.x;
-    float v[GL_NCOL], ss = 0.f;
+    float v[GL_NC], ss = 0.f;
 #pragma unroll
-    for (int i = 0; i < GL_NCOL; i++) { v[i] = h[t * GL_HID + i * 256 + threadIdx.x]; ss += v[i] * v[i]; }
-    const float r = rsqrtf(block_sum256(ss) / GL_HID + eps);
+    for (int i = 0; i < GL_NC; i++) { v[i] = h[t * GL_HID + i * GL_NT + threadIdx.x]; ss += v[i] * v[i]; }
+    const float r = rsqrtf(block_sum<GL_NT / WARP>(ss) / GL_HID + eps);
 #pragma unroll
-    for (int i = 0; i < GL_NCOL; i++) {
-        const int c = i * 256 + threadIdx.x;
+    for (int i = 0; i < GL_NC; i++) {
+        const int c = i * GL_NT + threadIdx.x;
         const float x = v[i] * r * w[c];
         if (xout) xout[t * GL_HID + c] = x;
         quant32(x, xq, t, GL_HID, c);
     }
 }
 extern "C" void gl_norm_quant(const float *h, const float *w, float eps, QX xq, float *xout, int T, cudaStream_t st) {
-    launch(gl_norm_quant_k, dim3(T), dim3(256), st, h, w, eps, xq, xout);
+    launch(gl_norm_quant_k, dim3(T), dim3(GL_NT), st, h, w, eps, xq, xout);
 }
 
 // The sandwich step between two matmuls: h += rms(y) * wpost (eps 1e-8), then x = rms(h) * wnext (eps 1e-5) quantized
 // for the next matmul. One block per row; a thread keeps its 26 columns in registers across both reductions.
-__global__ void __launch_bounds__(256) gl_add_norm_quant_k(float *h, const float *y, const float *wpost, const float *wnext, QX xq,
+__global__ void __launch_bounds__(GL_NT) gl_add_norm_quant_k(float *h, const float *y, const float *wpost, const float *wnext, QX xq,
                                                           float *xout) {
     PDL_ENTRY();
     const int64_t t = blockIdx.x;
-    float v[GL_NCOL], ss = 0.f;
+    float v[GL_NC], ss = 0.f;
 #pragma unroll
-    for (int i = 0; i < GL_NCOL; i++) { v[i] = y[t * GL_HID + i * 256 + threadIdx.x]; ss += v[i] * v[i]; }
-    const float r1 = rsqrtf(block_sum256(ss) / GL_HID + GL_POST_EPS);
+    for (int i = 0; i < GL_NC; i++) { v[i] = y[t * GL_HID + i * GL_NT + threadIdx.x]; ss += v[i] * v[i]; }
+    const float r1 = rsqrtf(block_sum<GL_NT / WARP>(ss) / GL_HID + GL_POST_EPS);
     ss = 0.f;
 #pragma unroll
-    for (int i = 0; i < GL_NCOL; i++) {
-        const int c = i * 256 + threadIdx.x;
+    for (int i = 0; i < GL_NC; i++) {
+        const int c = i * GL_NT + threadIdx.x;
         v[i] = h[t * GL_HID + c] + v[i] * r1 * wpost[c];
         h[t * GL_HID + c] = v[i];
         ss += v[i] * v[i];
     }
-    const float r2 = rsqrtf(block_sum256(ss) / GL_HID + GL_EPS);
+    const float r2 = rsqrtf(block_sum<GL_NT / WARP>(ss) / GL_HID + GL_EPS);
 #pragma unroll
-    for (int i = 0; i < GL_NCOL; i++) {
-        const int c = i * 256 + threadIdx.x;
+    for (int i = 0; i < GL_NC; i++) {
+        const int c = i * GL_NT + threadIdx.x;
         const float x = v[i] * r2 * wnext[c];
         if (xout) xout[t * GL_HID + c] = x;
         quant32(x, xq, t, GL_HID, c);
@@ -136,7 +143,7 @@ __global__ void __launch_bounds__(256) gl_add_norm_quant_k(float *h, const float
 }
 extern "C" void gl_add_norm_quant(float *h, const float *y, const float *wpost, const float *wnext, QX xq, float *xout, int T,
                                   cudaStream_t st) {
-    launch(gl_add_norm_quant_k, dim3(T), dim3(256), st, h, y, wpost, wnext, xq, xout);
+    launch(gl_add_norm_quant_k, dim3(T), dim3(GL_NT), st, h, y, wpost, wnext, xq, xout);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
