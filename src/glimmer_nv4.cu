@@ -249,6 +249,7 @@ static void gv_launch(const NW &W, XF4 x4, XH xh, const uint16_t *xf, int64_t ld
     int gx = nsm / nslice < 1 ? 1 : nsm / nslice;
     const int per = (ntiles + gx - 1) / gx;
     gx = (ntiles + per - 1) / per;
+    static_assert(L::SMEM <= 101376, "gn_gemv_k: more shared memory than a block gets");
     launch_smem(gn_gemv_k<NW_, CPW, WIDE, S, F4, FIN>, dim3(gx, nslice), dim3(NW_ * WARP), L::SMEM, st, W, x4, xh, xf, ldx, T, y, ldy, ys);
 }
 // y[t][r] = W[r] . x[t] (T <= 16), W4A4: K a multiple of 6656 in slices of 6656; returns the number of partial outputs
@@ -258,7 +259,7 @@ extern "C" int gn_gemv4(NW W, XF4 x, int T, float *y, int64_t ldy, int64_t ys, c
     const XH none = {NULL, NULL};
     const int n = W.cols / 6656;
     if (T > 8) gv_launch<13, 8, true, 2, true>(W, x, none, NULL, 0, T, y, ldy, ys, n, st);
-    else gv_launch<13, 8, false, 2, true>(W, x, none, NULL, 0, T, y, ldy, ys, n, st);
+    else gv_launch<13, 8, false, 3, true>(W, x, none, NULL, 0, T, y, ldy, ys, n, st);
     return n;
 }
 // W4A16: K = 6656 (2 slices of 3328) or 4096 (2 of 2048); returns 2. xf: unscaled fp16 rows (ldx apart) instead of x
@@ -267,11 +268,11 @@ static int gemvh(const NW &W, XH x, const uint16_t *xf, int64_t ldx, int T, floa
     if (T < 1 || T > MAXT || !W.perm) { fprintf(stderr, "gn_gemvh: T %d, perm %d\n", T, W.perm); exit(1); }
     const XF4 none = {NULL, NULL, NULL};
     if (W.cols == 6656) {
-        if (T > 8) gv_launch<13, 4, true, 3, false, FIN>(W, none, x, xf, ldx, T, y, ldy, ys, 2, st);
-        else gv_launch<13, 4, false, 3, false, FIN>(W, none, x, xf, ldx, T, y, ldy, ys, 2, st);
+        if (T > 8) gv_launch<13, 4, true, 5, false, FIN>(W, none, x, xf, ldx, T, y, ldy, ys, 2, st);
+        else gv_launch<13, 4, false, 5, false, FIN>(W, none, x, xf, ldx, T, y, ldy, ys, 2, st);
     } else if (W.cols == 4096) {
-        if (T > 8) gv_launch<8, 4, true, 3, false, FIN>(W, none, x, xf, ldx, T, y, ldy, ys, 2, st);
-        else gv_launch<8, 4, false, 3, false, FIN>(W, none, x, xf, ldx, T, y, ldy, ys, 2, st);
+        if (T > 8) gv_launch<8, 4, true, 5, false, FIN>(W, none, x, xf, ldx, T, y, ldy, ys, 2, st);
+        else gv_launch<8, 4, false, 5, false, FIN>(W, none, x, xf, ldx, T, y, ldy, ys, 2, st);
     } else { fprintf(stderr, "gn_gemvh: K = %d\n", W.cols); exit(1); }
     return 2;
 }
