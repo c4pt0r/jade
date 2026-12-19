@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+from array import array
 import sys
 import random
 import threading
@@ -187,6 +188,22 @@ def expand_images(ids: list[int], images: list) -> list[int]:
     return out + ids[at:]
 
 
+def common_prefix(a: bytes, b: bytes) -> int:
+    """How many leading int32 ids two id strings share: len(os.path.commonprefix) of the id lists, found by bisecting
+    on byte-slice comparisons (memcmp) instead of a Python loop over thousands of ids."""
+    n = min(len(a), len(b)) // 4 * 4
+    if a[:n] == b[:n]:
+        return n // 4
+    lo, hi = 0, n                       # a[:lo] == b[:lo], a[:hi] != b[:hi]
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if a[lo:mid] == b[lo:mid]:
+            lo = mid
+        else:
+            hi = mid
+    return lo // 4
+
+
 class ChatPrompts:
     """Builds the engine prompt of a chat request."""
 
@@ -195,7 +212,7 @@ class ChatPrompts:
         self.template = qt.ChatTemplate.from_file(template_path)
         self.encoder = qwen4_encoding.Qwen4ChatEncoder()
         self.defaults = defaults or Defaults()
-        self.recent: deque = deque(maxlen=SHARED_RECENT)   # recent system prefixes (tuples of ids)
+        self.recent: deque = deque(maxlen=SHARED_RECENT)   # recent system prefixes (ids as int32 bytes)
         self.lock = threading.Lock()
 
     def render_flat(self, messages, tools, kwargs) -> tuple[str, list]:
@@ -233,9 +250,9 @@ class ChatPrompts:
         system prefix (pi's differ in the working directory near their end, say)."""
         if head < SHARED_MIN or head >= len(ids):
             return []
-        sys_ids = tuple(ids[:head])
+        sys_ids = array("i", ids[:head]).tobytes()     # compared as bytes: equality and prefixes run as memcmp
         with self.lock:
-            common = max((len(os.path.commonprefix([sys_ids, r])) for r in self.recent if r != sys_ids), default=0)
+            common = max((common_prefix(sys_ids, r) for r in self.recent if r != sys_ids), default=0)
             if sys_ids in self.recent:
                 self.recent.remove(sys_ids)
             self.recent.append(sys_ids)
