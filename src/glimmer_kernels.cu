@@ -6,6 +6,7 @@
 //
 // Conventions as in kernels.cu: every kernel starts with PDL_ENTRY and is launched with programmatic dependent launch;
 // no float atomics, every cross-thread sum in a fixed order, so a forward is bit-identical across runs.
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <math.h>
 #include <stdint.h>
@@ -227,15 +228,19 @@ __device__ __forceinline__ uint32_t pack_h2(float a, float b) {
     return *(uint32_t *)&h;
 }
 __global__ void __launch_bounds__(256) gl_attn_k(const __half *q, const __half *Kc, const __half *Vc, int ring, const int *pos, int local,
-                                                float *part, int T) {
+                                                int tps, float *part, int T) {
     __shared__ __align__(16) __half Ks[AT_KT * AT_LD], Vs[AT_KT * AT_LD];
     PDL_ENTRY();
-    const int s = blockIdx.x, NS = gridDim.x, gkv = blockIdx.y, nw = blockDim.x / WARP;
+    const int s = blockIdx.x, gkv = blockIdx.y, nw = blockDim.x / WARP;
     const int w = threadIdx.x / WARP, lane = threadIdx.x % WARP, g = lane >> 2, tq = lane & 3;
-    const int t0 = blockIdx.z * nw, tlast = min(T, t0 + nw) - 1;
+    const int t0 = blockIdx.z * nw, tlast = min(T, t0 + nw) - 1;   // (warps past T only help stage the tiles)
     const int p0 = *pos, hi = p0 + tlast, lo = local ? max(0, p0 + t0 - (GL_WIN - 1)) : 0;
-    const int ntile = (hi - lo + AT_KT) / AT_KT, per = (ntile + NS - 1) / NS;
-    const int kbeg = s * per, kend = min(ntile, kbeg + per);
+    // tiles and splits at absolute key positions: tile k holds keys 32k .. 32k + 31, split group j tiles j tps ..
+    // (j tps + tps - 1). A row's partition then depends on its position only, not on the window it is computed in
+    // (its width T or first row): every window gives a row the same bits, so a speculative pass verifies exactly what
+    // a one-row step would have computed. The block's splits start at the group of its first tile.
+    const int tlo = lo / AT_KT, thi = hi / AT_KT, sg = tlo / tps + s;
+    const int kbeg = max(tlo, sg * tps), kend = min(thi + 1, sg * tps + tps);
     const int t = t0 + w;
     const bool valid = t < T;
     const int pt = p0 + t, lt = local ? max(0, pt - (GL_WIN - 1)) : 0;
@@ -256,12 +261,12 @@ __global__ void __launch_bounds__(256) gl_attn_k(const __half *q, const __half *
     float mrow[2] = {-INFINITY, -INFINITY}, lrow[2] = {0.f, 0.f};
     const float sc = 1.4426950408889634f * 0.08838834764831845f;   // log2(e) / sqrt(128)
     for (int kt = kbeg; kt < kend; kt++) {
-        const int kb = lo + kt * AT_KT;
+        const int kb = kt * AT_KT;
         __syncthreads();   // every warp is done with the previous tile
         for (int i = threadIdx.x; i < 2 * AT_KT * 16; i += blockDim.x) {
             const int which = i / (AT_KT * 16), r = i % (AT_KT * 16), key = r / 16, c = r % 16, kp = kb + key;
-            uint4 val = make_uint4(0, 0, 0, 0);   // keys past the block's last row: zeros (V must not be NaN under p = 0)
-            if (kp <= hi) val = *(const uint4 *)((which ? Vc : Kc) + ((int64_t)(kp % ring) * GL_NKV + gkv) * GL_HD + c * 8);
+            uint4 val = make_uint4(0, 0, 0, 0);   // keys outside the block's range: zeros (V must not be NaN under p = 0)
+            if (kp <= hi && kp >= lo) val = *(const uint4 *)((which ? Vc : Kc) + ((int64_t)(kp % ring) * GL_NKV + gkv) * GL_HD + c * 8);
             *(uint4 *)((which ? Vs : Ks) + key * AT_LD + c * 8) = val;
         }
         __syncthreads();
@@ -360,11 +365,13 @@ __global__ void __launch_bounds__(128) gl_merge_k(const float *part, int NS, int
     quant32(v, xq, t, GL_QD, h * GL_HD + d);
 }
 // rows of a launch: up to 8 rows (warps) a block
-extern "C" void gl_attention(const void *qh, const void *Kc, const void *Vc, int ring, const int *pos, int local, int nsplit, float *part,
-                             const float *qkvg, QX xq, float *out, int T, cudaStream_t st) {
-    const int nw = T < 8 ? T : 8;
+// tps: 32-key tiles per split (a split group's size; nsplit groups from the block's first one must cover its keys)
+extern "C" void gl_attention(const void *qh, const void *Kc, const void *Vc, int ring, const int *pos, int local, int nsplit, int tps,
+                             float *part, const float *qkvg, QX xq, float *out, int T, cudaStream_t st) {
+    // 8 warps a block whatever T: a narrow window's block would otherwise stage every K/V tile with one or two warps
+    const int nw = 8;
     launch(gl_attn_k, dim3(nsplit, GL_NKV, (T + nw - 1) / nw), dim3(nw * WARP), st, (const __half *)qh, (const __half *)Kc,
-           (const __half *)Vc, ring, pos, local, part, T);
+           (const __half *)Vc, ring, pos, local, tps, part, T);
     launch(gl_merge_k, dim3(T, GL_NH), dim3(GL_HD), st, (const float *)part, nsplit, T, qkvg, xq, out);
 }
 // Reference attention for A/B checks (GLIMMER_ATT_REF=1): one warp per (row, head), keys one at a time in fp32 with
@@ -452,3 +459,326 @@ __global__ void gl_set_int_k(int *p, int v) { PDL_ENTRY(); *p = v; }
 __global__ void gl_add_int_k(int *p, int v) { PDL_ENTRY(); *p += v; }
 extern "C" void gl_set_int(int *p, int v, cudaStream_t st) { launch(gl_set_int_k, dim3(1), dim3(1), st, p, v); }
 extern "C" void gl_add_int(int *p, int v, cudaStream_t st) { launch(gl_add_int_k, dim3(1), dim3(1), st, p, v); }
+
+// ---------------------------------------------------------------------------------------------------------------
+// DFlash-2 drafter (glimmer_draft.c). A draft is one block of GD_BLOCK rows (the pending token and 15 mask tokens) at
+// positions p .. p + 15 through 5 layers of the target's width; the drafter's K/V of the context (positions < p) come
+// from the target's taps (gd_tap, inside the verify windows and the prefill). Shapes and the computation follow vLLM's
+// qwen3_dflash2.py (the reference the checkpoint ships for) and llama.cpp's dflash2.cpp, which agree.
+// ---------------------------------------------------------------------------------------------------------------
+// the target's token rows, raw: the drafter shares the embedding module, not the target's weightless norm after it
+__global__ void __launch_bounds__(256) gd_embed_k(const uint8_t *table, const int *ids, float *h) {
+    PDL_ENTRY();
+    const int t = blockIdx.x;
+    const uint8_t *row = table + (int64_t)ids[t] * (GL_HID / 256 * 144);
+#pragma unroll
+    for (int i = 0; i < GL_NCOL; i++) h[(int64_t)t * GL_HID + i * 256 + threadIdx.x] = deq_q4k(row, i * 256 + threadIdx.x);
+}
+extern "C" void gd_embed(const uint8_t *table, const int *ids, float *h, int T, cudaStream_t st) {
+    launch(gd_embed_k, dim3(T), dim3(256), st, table, ids, h);
+}
+// tap k of rows 0 .. T - 1 of h (the residual after a tap layer) into the int8 taps rows: columns k * 6656 .. of 33280
+__global__ void __launch_bounds__(GL_NT) gd_tap_k(const float *h, QX taps, int k) {
+    PDL_ENTRY();
+    const int64_t t = blockIdx.x;
+#pragma unroll
+    for (int i = 0; i < GL_NC; i++) {
+        const int c = i * GL_NT + threadIdx.x;
+        quant32(h[t * GL_HID + c], taps, t, GD_TAPW, k * GL_HID + c);
+    }
+}
+extern "C" void gd_tap(const float *h, int T, QX taps, int k, cudaStream_t st) { launch(gd_tap_k, dim3(T), dim3(GL_NT), st, h, taps, k); }
+// v = sum of nx partials of x (xs floats apart; a GEMV's K slices, in order); res = v if set; out = rms(v) * w (eps
+// 1e-5) in fp32 if set and as int8 into xq. One block per row.
+__global__ void __launch_bounds__(GL_NT) gd_rms_k(const float *x, int nx, int64_t xs, float *res, const float *w, float *out, QX xq) {
+    PDL_ENTRY();
+    const int64_t t = blockIdx.x;
+    float v[GL_NC], ss = 0.f;
+#pragma unroll
+    for (int i = 0; i < GL_NC; i++) {
+        const int64_t c = t * GL_HID + i * GL_NT + threadIdx.x;
+        v[i] = x[c];
+        for (int k = 1; k < nx; k++) v[i] += x[k * xs + c];
+        ss += v[i] * v[i];
+    }
+    const float r = rsqrtf(block_sum<GL_NT / WARP>(ss) / GL_HID + GL_EPS);
+#pragma unroll
+    for (int i = 0; i < GL_NC; i++) {
+        const int c = i * GL_NT + threadIdx.x;
+        if (res) res[t * GL_HID + c] = v[i];
+        const float y = v[i] * r * w[c];
+        if (out) out[t * GL_HID + c] = y;
+        quant32(y, xq, t, GL_HID, c);
+    }
+}
+extern "C" void gd_rms(const float *x, int nx, int64_t xs, float *res, const float *w, float *out, QX xq, int T, cudaStream_t st) {
+    launch(gd_rms_k, dim3(T), dim3(GL_NT), st, x, nx, xs, res, w, out, xq);
+}
+// The grouped dynamic conv over a block's rows (2 taps, groups of 16 channels; row r % 16 is the in-block position):
+//   out[r, c] = (base[side, 0, c] + d[r, side, 0, g]) x[r, c] + [r % 16 >= 1] (base[side, 1, c] + d[r, side, 1, g]) x[r - 1, c]
+// d: the kernel projection of the sub-block's normed input, [row][side][tap][group] (1664). Input side (0) here; the
+// output side (1) is gd_conv_rms.
+__global__ void __launch_bounds__(GL_NT) gd_conv_k(const float *x, const float *d, const float *base, float *out, QX xq) {
+    PDL_ENTRY();
+    const int64_t r = blockIdx.x;
+#pragma unroll
+    for (int i = 0; i < GL_NC; i++) {
+        const int c = i * GL_NT + threadIdx.x, g = c / 16;
+        float a = (base[c] + d[r * GD_CONVW + g]) * x[r * GL_HID + c];
+        if (r % GD_BLOCK) a += (base[GL_HID + c] + d[r * GD_CONVW + GD_GROUPS + g]) * x[(r - 1) * GL_HID + c];
+        out[r * GL_HID + c] = a;
+        quant32(a, xq, r, GL_HID, c);
+    }
+}
+extern "C" void gd_conv(const float *x, const float *d, const float *base, float *out, QX xq, int T, cudaStream_t st) {
+    launch(gd_conv_k, dim3(T), dim3(GL_NT), st, x, d, base, out, xq);
+}
+// the output-side conv of a sub-block (x: nx partial sums), the residual add and the next norm:
+//   v = res + conv_1(x); res = v; out = rms(v) * w (fp32 if set, int8 into xq)
+__global__ void __launch_bounds__(GL_NT) gd_conv_rms_k(const float *x, int nx, int64_t xs, const float *d, const float *base, float *res,
+                                                      const float *w, float *out, QX xq) {
+    PDL_ENTRY();
+    const int64_t r = blockIdx.x;
+    float v[GL_NC], ss = 0.f;
+#pragma unroll
+    for (int i = 0; i < GL_NC; i++) {
+        const int c = i * GL_NT + threadIdx.x, g = c / 16;
+        float xc = x[r * GL_HID + c];
+        for (int k = 1; k < nx; k++) xc += x[k * xs + r * GL_HID + c];
+        float a = (base[2 * GL_HID + c] + d[r * GD_CONVW + 2 * GD_GROUPS + g]) * xc;
+        if (r % GD_BLOCK) {
+            float xp = x[(r - 1) * GL_HID + c];
+            for (int k = 1; k < nx; k++) xp += x[k * xs + (r - 1) * GL_HID + c];
+            a += (base[3 * GL_HID + c] + d[r * GD_CONVW + 3 * GD_GROUPS + g]) * xp;
+        }
+        v[i] = res[r * GL_HID + c] + a;
+        ss += v[i] * v[i];
+    }
+    const float rr = rsqrtf(block_sum<GL_NT / WARP>(ss) / GL_HID + GL_EPS);
+#pragma unroll
+    for (int i = 0; i < GL_NC; i++) {
+        const int c = i * GL_NT + threadIdx.x;
+        res[r * GL_HID + c] = v[i];
+        const float y = v[i] * rr * w[c];
+        if (out) out[r * GL_HID + c] = y;
+        quant32(y, xq, r, GL_HID, c);
+    }
+}
+extern "C" void gd_conv_rms(const float *x, int nx, int64_t xs, const float *d, const float *base, float *res, const float *w, float *out,
+                            QX xq, int T, cudaStream_t st) {
+    launch(gd_conv_rms_k, dim3(T), dim3(GL_NT), st, x, nx, xs, d, base, res, w, out, xq);
+}
+// Per-head RMSNorm (eps 1e-5) and NeoX RoPE (dims j and j + 64 rotate by p * theta^(-2j / 128), theta 5e5 as the
+// target's local layers) of row r at position *pos + r, then the K/V writes (fp16, slot p mod GD_RING).
+// layers == 0: a draft block's q / k / v rows ([q 4096 | k 1024 | v 1024]); q goes to qh [r][32][128] fp16, k / v to
+// layer cache c.K[0] / c.V[0]. layers == 5: context rows of every layer ([k 1024 | v 1024] x 5) into c.K[i] / c.V[i].
+// One warp per head; lane holds dims lane + 32 i.
+__global__ void __launch_bounds__(32) gd_qk_k(const float *src, int64_t ld, int layers, const float *q_norm, GdCache c, const int *pos,
+                                             __half *qh) {
+    PDL_ENTRY();
+    const int r = blockIdx.x, hd = blockIdx.y, lane = threadIdx.x, p = *pos + r;
+    const float *x, *nw;
+    int layer = 0, kh = 0;
+    const bool is_q = layers == 0 && hd < GD_NQ;
+    if (layers == 0) {
+        kh = hd - GD_NQ;
+        x = src + (int64_t)r * ld + (is_q ? hd * GL_HD : GD_NQ * GL_HD + kh * GL_HD);
+        nw = is_q ? q_norm : c.kn[0];
+    } else {
+        layer = hd / GD_NKV;
+        kh = hd % GD_NKV;
+        x = src + (int64_t)r * ld + layer * GD_KV + kh * GL_HD;
+        nw = c.kn[layer];
+    }
+    float v[4];
+#pragma unroll
+    for (int i = 0; i < 4; i++) v[i] = x[lane + 32 * i];
+    const float rr = rsqrtf(warp_sum(v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]) / GL_HD + GL_EPS);
+#pragma unroll
+    for (int i = 0; i < 4; i++) v[i] *= rr * nw[lane + 32 * i];
+    gl_rot(v[0], v[2], p, lane);
+    gl_rot(v[1], v[3], p, lane + 32);
+    if (is_q) {
+#pragma unroll
+        for (int i = 0; i < 4; i++) qh[((int64_t)r * GD_NQ + hd) * GL_HD + lane + 32 * i] = __float2half_rn(v[i]);
+        return;
+    }
+    const int64_t row = ((int64_t)(p % GD_RING) * GD_NKV + kh) * GL_HD;
+    __half *K = (__half *)c.K[layer], *V = (__half *)c.V[layer];
+    const float *vx = x + GD_NKV * GL_HD;   // v follows the k heads
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        K[row + lane + 32 * i] = __float2half_rn(v[i]);
+        V[row + lane + 32 * i] = __float2half_rn(vx[lane + 32 * i]);
+    }
+}
+extern "C" void gd_qk(const float *src, int64_t ld, int layers, const float *q_norm, GdCache c, const int *pos, void *qh, int T, cudaStream_t st) {
+    launch(gd_qk_k, dim3(T, layers ? layers * GD_NKV : GD_NQ + GD_NKV), dim3(32), st, src, ld, layers, q_norm, c, pos, (__half *)qh);
+}
+// Draft attention: the block's 16 rows attend (non-causally) to every block row and to the context keys of their own
+// 2048-key window (row r at p + r: keys p + r - 2047 ..). Block (split, kv head), warp w = query head 4 kv + w over
+// the 16 rows: one m16 tile of mma m16n8k16 (fp16 in, fp32 accumulate), as gl_attn_k does with a token's heads; the
+// window bound is per row. Keys: the union lo = max(0, p - 2047) .. p + 15, in 32-key tiles split over gridDim.x.
+__global__ void __launch_bounds__(128) gd_attn_k(const __half *q, const __half *Kc, const __half *Vc, const int *pos, float *part) {
+    __shared__ __align__(16) __half Ks[AT_KT * AT_LD], Vs[AT_KT * AT_LD];
+    PDL_ENTRY();
+    const int s = blockIdx.x, NS = gridDim.x, kv = blockIdx.y;
+    const int w = threadIdx.x / WARP, lane = threadIdx.x % WARP, g = lane >> 2, tq = lane & 3, h = kv * (GD_NQ / GD_NKV) + w;
+    const int p = *pos, hi = p + GD_BLOCK - 1, lo = max(0, p - (GL_WIN - 1));
+    const int ntile = (hi - lo + AT_KT) / AT_KT, per = (ntile + NS - 1) / NS;
+    const int kbeg = s * per, kend = min(ntile, kbeg + per);
+    const int lr[2] = {max(0, p + g - (GL_WIN - 1)), max(0, p + g + 8 - (GL_WIN - 1))};
+    uint32_t qa[8][4];
+#pragma unroll
+    for (int kk = 0; kk < 8; kk++) {
+        qa[kk][0] = *(const uint32_t *)(q + ((int64_t)g * GD_NQ + h) * GL_HD + 16 * kk + 2 * tq);
+        qa[kk][1] = *(const uint32_t *)(q + ((int64_t)(g + 8) * GD_NQ + h) * GL_HD + 16 * kk + 2 * tq);
+        qa[kk][2] = *(const uint32_t *)(q + ((int64_t)g * GD_NQ + h) * GL_HD + 16 * kk + 8 + 2 * tq);
+        qa[kk][3] = *(const uint32_t *)(q + ((int64_t)(g + 8) * GD_NQ + h) * GL_HD + 16 * kk + 8 + 2 * tq);
+    }
+    float acc[16][4];
+#pragma unroll
+    for (int n = 0; n < 16; n++) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
+    float mrow[2] = {-INFINITY, -INFINITY}, lrow[2] = {0.f, 0.f};
+    const float sc = 1.4426950408889634f * 0.08838834764831845f;   // log2(e) / sqrt(128)
+    for (int kt = kbeg; kt < kend; kt++) {
+        const int kb = lo + kt * AT_KT;
+        __syncthreads();
+        for (int i = threadIdx.x; i < 2 * AT_KT * 16; i += blockDim.x) {
+            const int which = i / (AT_KT * 16), rr = i % (AT_KT * 16), key = rr / 16, cc = rr % 16, kp = kb + key;
+            uint4 val = make_uint4(0, 0, 0, 0);
+            if (kp <= hi) val = *(const uint4 *)((which ? Vc : Kc) + ((int64_t)(kp % GD_RING) * GD_NKV + kv) * GL_HD + cc * 8);
+            *(uint4 *)((which ? Vs : Ks) + key * AT_LD + cc * 8) = val;
+        }
+        __syncthreads();
+        float sv[4][4];
+#pragma unroll
+        for (int n = 0; n < 4; n++) {
+            sv[n][0] = sv[n][1] = sv[n][2] = sv[n][3] = 0.f;
+#pragma unroll
+            for (int kk = 0; kk < 8; kk++) {
+                const __half *kr = Ks + (8 * n + g) * AT_LD + 16 * kk + 2 * tq;
+                mma_f16(sv[n], qa[kk], *(const uint32_t *)kr, *(const uint32_t *)(kr + 8));
+            }
+        }
+        float mx[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+        for (int n = 0; n < 4; n++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const int kp = kb + 8 * n + 2 * tq + (e & 1);
+                const float v = kp <= hi && kp >= lr[e >> 1] ? sv[n][e] * sc : -INFINITY;
+                sv[n][e] = v;
+                mx[e >> 1] = fmaxf(mx[e >> 1], v);
+            }
+#pragma unroll
+        for (int r = 0; r < 2; r++) {
+            mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffff, mx[r], 1));
+            mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffff, mx[r], 2));
+            const float mn = fmaxf(mrow[r], mx[r]);
+            const float alpha = mn == -INFINITY ? 1.f : exp2f(mrow[r] - mn);
+            mrow[r] = mn;
+            lrow[r] *= alpha;
+#pragma unroll
+            for (int n = 0; n < 16; n++) { acc[n][2 * r] *= alpha; acc[n][2 * r + 1] *= alpha; }
+        }
+#pragma unroll
+        for (int n = 0; n < 4; n++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                const float m = mrow[e >> 1];
+                const float pr = m == -INFINITY ? 0.f : exp2f(sv[n][e] - m);
+                lrow[e >> 1] += pr;
+                sv[n][e] = pr;
+            }
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+            uint32_t a[4] = {pack_h2(sv[2 * j][0], sv[2 * j][1]), pack_h2(sv[2 * j][2], sv[2 * j][3]),
+                             pack_h2(sv[2 * j + 1][0], sv[2 * j + 1][1]), pack_h2(sv[2 * j + 1][2], sv[2 * j + 1][3])};
+            const __half *vrow = Vs + (16 * j + ((lane >> 3) & 1) * 8 + (lane & 7)) * AT_LD + (lane >> 4) * 8;
+#pragma unroll
+            for (int nn = 0; nn < 8; nn++) {
+                uint32_t b0, b1, b2, b3;
+                const uint32_t addr = (uint32_t)__cvta_generic_to_shared(vrow + nn * 16);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(addr));
+                mma_f16(acc[2 * nn], a, b0, b1);
+                mma_f16(acc[2 * nn + 1], a, b2, b3);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+        lrow[r] += __shfl_xor_sync(0xffffffff, lrow[r], 1);
+        lrow[r] += __shfl_xor_sync(0xffffffff, lrow[r], 2);
+        const int row = g + 8 * r;
+        float *o = part + (((int64_t)s * GD_BLOCK + row) * GD_NQ + h) * (GL_HD + 2);
+        const float inv = lrow[r] > 0.f ? 1.f / lrow[r] : 0.f;
+#pragma unroll
+        for (int n = 0; n < 16; n++) *(float2 *)(o + 8 * n + 2 * tq) = make_float2(acc[n][2 * r] * inv, acc[n][2 * r + 1] * inv);
+        if (tq == 0) { o[GL_HD] = mrow[r]; o[GL_HD + 1] = lrow[r]; }
+    }
+}
+__global__ void __launch_bounds__(128) gd_merge_k(const float *part, int NS, float *out, QX xq) {
+    PDL_ENTRY();
+    const int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+    float M = -INFINITY;
+    for (int s = 0; s < NS; s++) {
+        const float *o = part + (((int64_t)s * GD_BLOCK + t) * GD_NQ + h) * (GL_HD + 2);
+        if (o[GL_HD + 1] > 0.f) M = fmaxf(M, o[GL_HD]);
+    }
+    float num = 0.f, den = 0.f;
+    for (int s = 0; s < NS; s++) {
+        const float *o = part + (((int64_t)s * GD_BLOCK + t) * GD_NQ + h) * (GL_HD + 2);
+        const float l = o[GL_HD + 1];
+        if (l > 0.f) {
+            const float wgt = exp2f(o[GL_HD] - M) * l;
+            num += wgt * o[d];
+            den += wgt;
+        }
+    }
+    const float v = num / den;
+    out[(int64_t)t * GL_QD + h * GL_HD + d] = v;
+    quant32(v, xq, t, GL_QD, h * GL_HD + d);
+}
+extern "C" void gd_attention(const void *qh, const void *Kc, const void *Vc, const int *pos, float *part, float *out, QX xq, cudaStream_t st) {
+    launch(gd_attn_k, dim3(GD_NS, GD_NKV), dim3(128), st, (const __half *)qh, (const __half *)Kc, (const __half *)Vc, pos, part);
+    launch(gd_merge_k, dim3(GD_BLOCK, GD_NQ), dim3(GL_HD), st, (const float *)part, GD_NS, out, xq);
+}
+// Candidate selector, the greedy chain walk over the 15 slots: score[c] = unary[e][c] + <A[pred] * hid[e], B[cand[e][c]]>,
+// pred = the anchor for slot 0, else the previous slot's pick (ties: the better-ranked candidate). out: 15 tokens and
+// per slot the walk's softmax probability of its pick (the window policy's confidence).
+__global__ void __launch_bounds__(GD_TOPK * WARP) gd_select_k(const float *unary, const int *cand, const float *hid, const __nv_bfloat16 *A,
+                                                            const __nv_bfloat16 *B, const int *anchor, int *out_tok, float *out_conf) {
+    PDL_ENTRY();
+    __shared__ float score[GD_TOPK];
+    __shared__ int pick;
+    const int w = threadIdx.x / WARP, lane = threadIdx.x % WARP;
+    int pred = *anchor;
+    for (int e = 0; e < GD_BLOCK - 1; e++) {
+        const int c = cand[e * GD_TOPK + w];
+        const __nv_bfloat16 *a = A + (int64_t)pred * GD_RANK, *b = B + (int64_t)c * GD_RANK;
+        float s = 0.f;
+        for (int i = lane; i < GD_RANK; i += WARP) s += __bfloat162float(a[i]) * hid[e * GD_RANK + i] * __bfloat162float(b[i]);
+        s = warp_sum(s);
+        if (lane == 0) score[w] = unary[e * GD_TOPK + w] + s;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            int bi = 0;
+            for (int i = 1; i < GD_TOPK; i++) if (score[i] > score[bi]) bi = i;
+            float z = 0.f;
+            for (int i = 0; i < GD_TOPK; i++) z += __expf(score[i] - score[bi]);
+            pick = bi;
+            out_tok[e] = cand[e * GD_TOPK + bi];
+            out_conf[e] = 1.f / z;
+        }
+        __syncthreads();
+        pred = cand[e * GD_TOPK + pick];
+        __syncthreads();
+    }
+}
+extern "C" void gd_select(const float *unary, const int *cand, const float *hid, const void *A, const void *B, const int *anchor, int *out_tok,
+                          float *out_conf, cudaStream_t st) {
+    launch(gd_select_k, dim3(1), dim3(GD_TOPK * WARP), st, unary, cand, hid, (const __nv_bfloat16 *)A, (const __nv_bfloat16 *)B, anchor,
+           out_tok, out_conf);
+}

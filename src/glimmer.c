@@ -60,6 +60,11 @@ static QW stack(int n, const GTensor **t) {
 }
 #define STACK(...) stack(sizeof((const GTensor *[]){__VA_ARGS__}) / sizeof(const GTensor *), (const GTensor *[]){__VA_ARGS__})
 
+// global-layer attention splits that cover every position of the context (uncaptured runs, the plain decode graph)
+static int gl_att_ns_max(GModel *m) { return m->max_ctx / (GL_ATT_TPS_GLOBAL * 32) + 1; }
+// ... for windows whose rows end before the context bucket of position p ends
+static int gl_bucket(int p) { return (p + MAXT) / GL_CTX_BUCKET + 1; }
+static int gl_att_ns(int bucket) { return bucket * GL_CTX_BUCKET / (GL_ATT_TPS_GLOBAL * 32) + 1; }
 static void gl_load(GModel *m, const char *path) {
     if (gguf_open(&m->g, path)) exit(1);
     if (gguf_int(&m->g, "muse-glimmer.block_count", 0) != GL_NL || gguf_int(&m->g, "muse-glimmer.embedding_length", 0) != GL_HID ||
@@ -107,7 +112,8 @@ static void gl_load(GModel *m, const char *path) {
     m->y = dalloc((size_t)R * GL_HID * 4);
     m->qkvg = dalloc((size_t)R * GL_QKVG * 4);
     m->qh = dalloc((size_t)R * GL_QD * 2);
-    size_t pd = (size_t)GL_ATT_SPLIT * MAXT, pp = (size_t)m->chunk;
+    size_t pd = (size_t)(m->max_ctx / (GL_ATT_TPS_GLOBAL * 32) + 2) * MAXT, pp = (size_t)m->chunk;
+    m->wgraph = calloc((size_t)(m->max_ctx / GL_CTX_BUCKET + 2) * (MAXT + 1), sizeof(cudaGraphExec_t));
     m->part = dalloc((pd > pp ? pd : pp) * GL_NH * (GL_HD + 2) * 4);
     m->gu = dalloc((size_t)MAXT * 2 * GL_FF * 4);
     m->logits = dalloc((size_t)MAXT * GL_VOCAB * 4);
@@ -117,6 +123,10 @@ static void gl_load(GModel *m, const char *path) {
     m->hq.q = dalloc(xn); m->hq.d = dalloc(xn / 32 * 4); m->hq.s = dalloc(xn / 16 * 4);
     m->tokens = dalloc((size_t)m->max_ctx * 4);
     m->pos = dalloc(4);
+    m->pos_tmp = dalloc(4);
+    m->samp = dalloc(sizeof(SampleP));   // zero: greedy
+    m->tap_r0 = 1 << 30;
+    m->att_ns = gl_att_ns_max(m);
     m->out_tok = dalloc(MAXT * 4);
     for (int T = 1; T <= MAXT; T++) {   // identity plans for the dense GEMVs
         Plan *p = calloc(1, sizeof(Plan));
@@ -199,9 +209,9 @@ static void gl_forward(GModel *m, int T, int pf) {
         GP("qkvg", gl_mm(m, L->wqkvg, T, m->xq, m->qkvg, GL_QKVG, pf));
         GP("qk_prep", gl_qk_prep(m->qkvg, L->q_norm, L->k_norm, m->pos, L->local, L->K, L->V, L->ring, m->qh, T, st));
         // decode: split the keys (a local layer has at most GL_WIN + T - 1 of them); prefill: the chunk's rows fill the GPU
-        int ns = pf ? 1 : L->local ? GL_ATT_SPLIT_LOCAL : GL_ATT_SPLIT;
+        int ns = pf ? 1 : L->local ? GL_ATT_SPLIT_LOCAL : m->att_ns, tps = pf ? 1 << 24 : L->local ? GL_ATT_TPS_LOCAL : GL_ATT_TPS_GLOBAL;
         if (att_ref) GP("attention", gl_attention_ref(m->qh, L->K, L->V, L->ring, m->pos, L->local, m->part, m->qkvg, m->xq, NULL, T, st));
-        else GP(L->local ? "attn_local" : "attn_global", gl_attention(m->qh, L->K, L->V, L->ring, m->pos, L->local, ns, m->part, m->qkvg, m->xq, NULL, T, st));
+        else GP(L->local ? "attn_local" : "attn_global", gl_attention(m->qh, L->K, L->V, L->ring, m->pos, L->local, ns, tps, m->part, m->qkvg, m->xq, NULL, T, st));
         GP("o_proj", gl_mm(m, L->wo, T, m->xq, m->y, GL_HID, pf));
         GP("norms", gl_add_norm_quant(m->h, m->y, 1, 0, L->post_attn_norm, L->ffn_norm, m->xq, NULL, T, st));
         if (pf) {   // gate/up with silu(gate) * up quantized in the epilogue, then down
@@ -215,6 +225,8 @@ static void gl_forward(GModel *m, int T, int pf) {
         GP("norms", gl_add_norm_quant(m->h, m->y, ny, (int64_t)MAXT * GL_HID, L->post_ffn_norm, l + 1 < GL_NL ? m->L[l + 1].attn_norm : m->out_norm,
                                       m->xq, NULL, T, st));
         after_layer(m, l + 1, T);
+        if (m->gd && l % 12 == 1 && m->tap_r0 < T)   // the drafter's taps: the residual after layers 1, 13, 25, 37, 49
+            GP("taps", gd_tap(m->h + (size_t)m->tap_r0 * GL_HID, T - m->tap_r0, m->gd->taps, l / 12, st));
     }
 }
 // logits (softcapped) of rows r0 .. r0 + n - 1 of the final-norm rows in xq into m->logits rows 0.., greedy ids into out_tok
@@ -222,6 +234,14 @@ static void gl_head(GModel *m, int r0, int n) {
     QX x = qx_rows(m->xq, r0, GL_HID);
     GP("lm_head", gl_mm(m, m->lm_head, n, x, m->logits, GL_VOCAB, 0));
     GP("softcap+argmax", gl_softcap(m->logits, (int64_t)n * GL_VOCAB, m->st); k_argmax(m->logits, GL_VOCAB, m->out_tok, n, m->st));
+}
+
+// rows r0 .. r0 + n - 1 of the final-norm rows: logits (softcapped) and the request's sampling (greedy: argmax) into
+// out_tok; row r draws with the uniform of position *pos + r (the position it is computed at, as every window does)
+static void gl_head_sample(GModel *m, int r0, int n, const int *pos) {
+    QX x = qx_rows(m->xq, r0, GL_HID);
+    GP("lm_head", gl_mm(m, m->lm_head, n, x, m->logits, GL_VOCAB, 0));
+    GP("softcap+sample", gl_softcap(m->logits, (int64_t)n * GL_VOCAB, m->st); k_sample(m->logits, GL_VOCAB, m->out_tok, n, m->samp, pos, m->st));
 }
 
 // the residual norms of a forward (GLIMMER_RNORM_OUT): device [GL_NL + 1][R], gathered into host [GL_NL + 1][np]
@@ -246,7 +266,12 @@ static int gl_prefill(GModel *m, const int *toks, int n, int dump_last, float *d
         T = n - p0 < C ? n - p0 : C;
         gl_set_int(m->pos, p0, m->st);
         hdump_r0 = p0;
+        m->tap_r0 = n - GL_WIN - p0 > 0 ? n - GL_WIN - p0 : 0;   // the drafter needs the context of the last GL_WIN positions
         gl_forward(m, T, pf && T > MAXT ? 1 : 0);
+        if (m->gd && m->tap_r0 < T) {
+            gl_set_int(m->pos_tmp, p0 + m->tap_r0, m->st);
+            gd_ctx(m, T - m->tap_r0, pf && T > MAXT, m->pos_tmp);
+        }
         rn_collect(m, p0, T);
         if (dump_last && p0 + T > n - dump_last) {   // rows of this chunk among the last dump_last
             for (int r = (n - dump_last > p0 ? n - dump_last - p0 : 0); r < T; r += MAXT) {
@@ -348,9 +373,11 @@ static int gl_tbench(GModel *m, int iters) {
         gl_set_int(m->pos, p0, m->st);
         cudaGraph_t g;
         cudaGraphExec_t ge;
+        m->att_ns = gl_att_ns(gl_bucket(p0));
         CK(cudaStreamBeginCapture(m->st, cudaStreamCaptureModeThreadLocal));
         gl_forward(m, T, 0);
         gl_head(m, 0, T);
+        if (m->gd) { m->tap_r0 = 0; gd_ctx(m, T, 0, m->pos); }
         CK(cudaStreamEndCapture(m->st, &g));
         CK(cudaGraphInstantiate(&ge, g, 0));
         cudaGraphDestroy(g);
@@ -384,6 +411,119 @@ static int gl_tbench(GModel *m, int iters) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Speculative decoding. A pass verifies a window of T = 1 + k rows at host_pos: the pending token and k drafts. The
+// window's graph (one per T, captured on first use) runs the forward with the drafter's taps, the head with the
+// request's sampling on every row, and the drafter's context K/V of the T rows. Drafts are accepted while they equal
+// the target's own token for their row; the first mismatch is replaced by the target's token. A row's token is drawn
+// with the uniform of (seed, its position), so a re-verified position draws the same token: the loop samples exactly
+// from the target, greedy or not. No state to commit: K/V are positional and a rejected row is overwritten later.
+// Drafts: a prompt-lookup match of 8+ tokens is verified as is (pol_lookup sizes it), otherwise DFlash-2 proposes 15
+// tokens and pol_window picks how many to verify from their confidences and the fixed window cost table below.
+// ---------------------------------------------------------------------------------------------------------------
+// verify window cost (ms) by width, RTX 5090, short context (GLIMMER_TBENCH, gl_gemv): the policy's fixed table, to
+// which the draft's cost is added (output must not depend on timing: docs/DEVELOPMENT.md)
+static const double gl_cost[MAXT + 1] = {0, 12.07, 12.07, 12.21, 12.33, 12.50, 12.67, 12.78, 13.14, 13.63, 13.79, 14.07, 14.42, 14.79,
+                                         14.97, 15.22, 15.47};
+#define GL_DRAFT_MS 1.0
+void gl_pol_init(Policy *p) {
+    pol_init(p);
+    for (int t = 1; t <= MAXT; t++) p->base[t] = gl_cost[t] + GL_DRAFT_MS;
+}
+static cudaGraphExec_t gl_wgraph(GModel *m, int T) {
+    const int b = gl_bucket(m->host_pos);
+    cudaGraphExec_t *ge = &m->wgraph[(size_t)b * (MAXT + 1) + T];
+    if (!*ge) {
+        cudaGraph_t g;
+        CK(cudaStreamBeginCapture(m->st, cudaStreamCaptureModeThreadLocal));
+        m->tap_r0 = 0;
+        m->att_ns = gl_att_ns(b);
+        gl_forward(m, T, 0);
+        gl_head_sample(m, 0, T, m->pos);
+        if (m->gd) gd_ctx(m, T, 0, m->pos);
+        CK(cudaStreamEndCapture(m->st, &g));
+        CK(cudaGraphInstantiate(ge, g, 0));
+        cudaGraphDestroy(g);
+        m->att_ns = gl_att_ns_max(m);
+    }
+    return *ge;
+}
+// verify win[0 .. T) at host_pos (the tokens are copied into place); out[i]: the target's token after row i
+void gl_verify(GModel *m, const int *win, int T, int *out) {
+    CK(cudaMemcpyAsync(m->tokens + m->host_pos, win, T * 4, cudaMemcpyHostToDevice, m->st));
+    CK(cudaMemcpyAsync(m->pos, &m->host_pos, 4, cudaMemcpyHostToDevice, m->st));
+    CK(cudaGraphLaunch(gl_wgraph(m, T), m->st));
+    CK(cudaMemcpyAsync(out, m->out_tok, T * 4, cudaMemcpyDeviceToHost, m->st));
+    CK(cudaStreamSynchronize(m->st));
+}
+// Prompt positions p0 .. p1 - 1 (m->tokens holds them from p0 on): prefill chunks, the drafter's context of the last
+// GL_WIN of them; then the token after position p1 - 1, sampled as a window row at that position would be. host_pos = p1.
+int gl_prefill_run(GModel *m, int p0, int p1) {
+    int T = 0, c0 = p0;
+    while (c0 < p1) {
+        T = p1 - c0 < m->chunk ? p1 - c0 : m->chunk;
+        gl_set_int(m->pos, c0, m->st);
+        m->tap_r0 = p1 - GL_WIN - c0 > 0 ? p1 - GL_WIN - c0 : 0;
+        gl_forward(m, T, T > MAXT);
+        if (m->gd && m->tap_r0 < T) {
+            gl_set_int(m->pos_tmp, c0 + m->tap_r0, m->st);
+            gd_ctx(m, T - m->tap_r0, T > MAXT, m->pos_tmp);
+        }
+        c0 += T;
+    }
+    m->tap_r0 = 1 << 30;
+    gl_set_int(m->pos_tmp, p1 - 1, m->st);
+    gl_head_sample(m, T - 1, 1, m->pos_tmp);
+    int tok;
+    CK(cudaMemcpyAsync(&tok, m->out_tok, 4, cudaMemcpyDeviceToHost, m->st));
+    CK(cudaStreamSynchronize(m->st));
+    m->host_pos = p1;
+    return tok;
+}
+// One pass after the pending token tok at host_pos: drafts (up to kmax), verification. acc: tok then the accepted
+// drafts (returns their number, >= 1); *next: the target's token after them. Commits: host_pos advances past acc.
+int gl_pass(GModel *m, GSpec *sp, int tok, int kmax, int *acc, int *next) {
+    int win[MAXT], out[MAXT], k = 0, match = 0, lookup = 0;
+    float conf[GD_BLOCK];
+    win[0] = tok;
+    ng_push(&sp->ng, tok);   // the lookup index holds the committed tokens and the pending one
+    if (kmax > MAXT - 1) kmax = MAXT - 1;
+    if (sp->spec && kmax > 0) {
+        k = sp->lookup ? ng_draft(&sp->ng, kmax, win + 1, &match) : 0;
+        if (k && (!m->gd || match >= 8)) {
+            k = pol_lookup(&sp->pol, k, match);
+            lookup = k > 0;
+        } else k = 0;
+        if (!lookup && m->gd) {
+            double t0 = now();
+            gd_draft(m, tok, m->host_pos, win + 1, conf);
+            sp->draft_ms += (now() - t0) * 1e3;
+            sp->drafts++;
+            k = sp->fixed ? sp->fixed : pol_window(&sp->pol, conf, kmax);
+            if (k > kmax) k = kmax;
+        }
+    }
+    const int T = 1 + k;
+    double t0 = now();
+    gl_verify(m, win, T, out);
+    sp->verify_ms += (now() - t0) * 1e3;
+    int a = 0;
+    while (a < k && win[1 + a] == out[a]) a++;
+    pol_observe(&sp->pol, T, 0, a, lookup ? NULL : conf, lookup, match);
+    for (int i = 0; i <= a; i++) {
+        acc[i] = win[i];
+        if (i) ng_push(&sp->ng, win[i]);
+    }
+    *next = out[a];
+    m->host_pos += a + 1;
+    sp->passes++;
+    sp->rows += T;
+    sp->accepted += a;
+    if (lookup) { sp->lk_passes++; sp->lk_acc += a; }
+    if (T <= MAXT) sp->hist[T]++;
+    return a + 1;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // CLI
 // ---------------------------------------------------------------------------------------------------------------
 static int byte_of_cp[512];
@@ -407,13 +547,80 @@ static const char *gl_usage =
     "  -n N              tokens to generate greedily (default 128)\n"
     "  --dump            write the last prompt row's logits (fp32 [202048]) to $GLIMMER_LOGITS_OUT (default /tmp/glimmer-logits.bin)\n"
     "  --ppl             perplexity as llama-perplexity computes it (GLIMMER_PPL_CTX tokens a chunk, default 512)\n"
+    "  --draft FILE      the DFlash-2 drafter GGUF (dflash-*.gguf; default $GLIMMER_DRAFT)\n"
+    "  --spec            speculative decoding (DFlash-2 + prompt lookup), prints acceptance and speed\n"
+    "  --nolookup        no prompt-lookup drafts\n"
     "settings: docs/ENV.md, \"Muse Glimmer\"\n";
 
+// --spec: the serve loop's passes on one prompt, greedy (GLIMMER_TEMP / GLIMMER_SEED: sampled); GLIMMER_SPEC_FIXED=k
+// verifies k DFlash drafts every pass instead of the policy's choice (acceptance measurements)
+static int gl_spec_cli(GModel *m, const int *prompt, int np, int n_gen, int lookup) {
+    static GSpec sp;
+    sp.spec = 1;
+    sp.lookup = lookup;
+    sp.fixed = env_int("GLIMMER_SPEC_FIXED", 0);
+    SampleP smp = {0.f, 1.f, 0, 0};
+    if (getenv("GLIMMER_TEMP")) smp.temp = (float)atof(getenv("GLIMMER_TEMP"));
+    smp.seed = env_int("GLIMMER_SEED", 0);
+    CK(cudaMemcpyAsync(m->samp, &smp, sizeof smp, cudaMemcpyHostToDevice, m->st));
+    gl_pol_init(&sp.pol);
+    ng_init(&sp.ng, m->max_ctx);
+    for (int i = 0; i < np; i++) ng_push(&sp.ng, prompt[i]);
+    CK(cudaMemcpyAsync(m->tokens, prompt, (size_t)np * 4, cudaMemcpyHostToDevice, m->st));
+    double t0 = now();
+    int tok = gl_prefill_run(m, 0, np);
+    double t1 = now();
+    {   // capture every window width's graph for this context bucket, and the draft's, before the clock starts
+        const int hp = m->host_pos;
+        int win[MAXT] = {0}, out[MAXT], dt[GD_BLOCK];
+        float dc[GD_BLOCK];
+        for (int T = 1; T <= MAXT; T++) gl_wgraph(m, T);
+        if (m->gd) gd_draft(m, tok, hp, dt, dc);
+        (void)win; (void)out;
+        m->host_pos = hp;
+    }
+    FILE *ids_out = getenv("GLIMMER_IDS_OUT") ? fopen(getenv("GLIMMER_IDS_OUT"), "w") : NULL;
+    if (ids_out) for (int i = 0; i < np; i++) fprintf(ids_out, i ? ",%d" : "%d", prompt[i]);
+    int emitted = 0, acc[MAXT], next, stop = 0;
+    double t2 = 0;
+    while (emitted < n_gen && !stop && m->host_pos + MAXT < m->max_ctx) {
+        if (tok == GL_EOS || tok == GL_EOT) break;
+        int n = gl_pass(m, &sp, tok, n_gen - emitted - 1, acc, &next);
+        if (emitted == 0) t2 = now();   // (the first pass captures its graphs)
+        for (int i = 0; i < n && !stop; i++) {
+            if (acc[i] == GL_EOS || acc[i] == GL_EOT) {
+                if (ids_out) fprintf(ids_out, ",%d", acc[i]);
+                stop = 1;
+                break;
+            }
+            gl_print_token(m, acc[i]);
+            if (ids_out) fprintf(ids_out, ",%d", acc[i]);
+            emitted++;
+        }
+        fflush(stdout);
+        tok = next;
+    }
+    double t3 = now();
+    if (ids_out) { if (tok == GL_EOS || tok == GL_EOT) fprintf(ids_out, ",%d", tok); fclose(ids_out); }
+    printf("\n");
+    fprintf(stderr, "[prefill %d tok %.3f s | %d tokens in %ld passes: %.2f a pass (lookup passes %ld, %.2f), %.1f tok/s after the first pass;"
+                    " verify %.2f ms, draft %.2f ms a pass]\n", np, t1 - t0, emitted, sp.passes, (double)(sp.accepted + sp.passes) / sp.passes,
+            sp.lk_passes, sp.lk_passes ? (double)sp.lk_acc / sp.lk_passes + 1 : 0.0, sp.passes > 1 ? (emitted - 1) / (t3 - t2) : 0.0,
+            sp.verify_ms / sp.passes, sp.drafts ? sp.draft_ms / sp.drafts : 0.0);
+    fprintf(stderr, "window widths:");
+    for (int t = 1; t <= MAXT; t++) if (sp.hist[t]) fprintf(stderr, " %d:%ld", t, sp.hist[t]);
+    fprintf(stderr, "\n");
+    return 0;
+}
+
 int glimmer_main(int argc, char **argv) {
-    const char *path = NULL, *ids_arg = NULL;
-    int n_gen = 128, dump = 0, do_ppl = 0;
+    const char *path = NULL, *ids_arg = NULL, *draft = getenv("GLIMMER_DRAFT");
+    int n_gen = 128, dump = 0, do_ppl = 0, spec = 0, lookup = 1;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--model") && i + 1 < argc) path = argv[++i];
+        else if (!strcmp(argv[i], "--draft") && i + 1 < argc) draft = argv[++i];
+        else if (!strcmp(argv[i], "--spec")) spec = 1;
+        else if (!strcmp(argv[i], "--nolookup")) lookup = 0;
         else if (!strcmp(argv[i], "-n") && i + 1 < argc) n_gen = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ids") && i + 1 < argc) ids_arg = argv[++i];
         else if (!strcmp(argv[i], "--dump")) dump = 1;
@@ -456,6 +663,8 @@ int glimmer_main(int argc, char **argv) {
     gl_load(m, path);
     fprintf(stderr, "loaded in %.1f s; context %d, prefill chunk %d\n", now() - t0, m->max_ctx, m->chunk);
     if (do_ppl) return gl_ppl(m, prompt, np);
+    if (draft && *draft && (spec || env_int("GLIMMER_TBENCH", 0))) m->gd = gd_load(m, draft);
+    if (spec) return gl_spec_cli(m, prompt, np, n_gen, lookup);
 
     const char *rn_path = getenv("GLIMMER_RNORM_OUT"), *resid_path = getenv("GLIMMER_RESID_OUT");
     if (rn_path) {
