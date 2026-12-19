@@ -44,6 +44,16 @@
 #define GL_ATT_TPS_LOCAL 2    // 64 keys a split: a local layer's window (<= GL_WIN + 15 keys, 67 tiles) takes <= 35
 #define GL_ATT_SPLIT_LOCAL 35
 #define GL_ATT_TPS_GLOBAL 8   // 256 keys a split; a window graph launches enough for its context bucket
+// ... up to 16K keys: past them the global layers' splits grow (gl_gsplit_*: 32 tiles to 128K, 128 beyond), so that a
+// 128K context takes 176 splits instead of 513 and 1M 400 instead of 4097 (the merge's cost grows with the splits).
+// The groups sit at absolute key positions like the fixed ones: a row's partition depends on its position only.
+#ifdef __CUDACC__
+#define GL_HDF __host__ __device__ static inline
+#else
+#define GL_HDF static inline
+#endif
+GL_HDF int gl_gsplit_start(int j) { return j < 64 ? 8 * j : j < 176 ? 512 + 32 * (j - 64) : 4096 + 128 * (j - 176); }
+GL_HDF int gl_gsplit_of(int tile) { return tile < 512 ? tile / 8 : tile < 4096 ? 64 + (tile - 512) / 32 : 176 + (tile - 4096) / 128; }
 // (measured, T = 1 / 8 / 16 ms: local 4 tiles a split 10.42 / 11.52 / 12.95, 2: 10.21 / 11.32 / 12.91, 1: 10.27 / 11.57 /
 // 13.25 at 363 tokens; global 4 tiles is 0.15 ms faster there but 0.2 - 0.35 ms slower at 16K)
 #define GL_CTX_BUCKET 4096    // window graphs are captured per (width, context rounded up to this)
@@ -123,7 +133,8 @@ void gl_add_norm_out(float *h, const float *y, int ny, int64_t ys, const float *
                      cudaStream_t st);
 void gl_swiglu_f4(const float *gu, int T, float gs, XF4 o, GlPf pf, cudaStream_t st);   // gs <= 0: dynamic per row
 void gl_merge_h(const float *part, int nsplit, const float *qkvg, int64_t gys, XH o, int T, cudaStream_t st);
-void gl_merge_f(const float *part, int nsplit, const float *qkvg, int64_t gys, uint16_t *out, int T, cudaStream_t st);
+void gl_merge_f(const float *part, int nsplit, const int *pos, int local, int tps, const float *qkvg, int64_t gys, uint16_t *out, int T,
+                cudaStream_t st);
 // glimmer_gemv.cu
 int gl_gemv(QW W, QX xq, int T, float *y, int64_t ldy, int64_t ys, cudaStream_t st);
 // glimmer_nv4.cu: the NVFP4 matmuls

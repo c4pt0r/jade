@@ -74,10 +74,10 @@ static QW stack(int n, const GTensor **t) {
 #define STACK(...) stack(sizeof((const GTensor *[]){__VA_ARGS__}) / sizeof(const GTensor *), (const GTensor *[]){__VA_ARGS__})
 
 // global-layer attention splits that cover every position of the context (uncaptured runs, the plain decode graph)
-static int gl_att_ns_max(GModel *m) { return m->max_ctx / (GL_ATT_TPS_GLOBAL * 32) + 1; }
+static int gl_att_ns_max(GModel *m) { return gl_gsplit_of(m->max_ctx / 32) + 1; }
 // ... for windows whose rows end before the context bucket of position p ends
 static int gl_bucket(int p) { return (p + MAXT) / GL_CTX_BUCKET + 1; }
-static int gl_att_ns(int bucket) { return bucket * GL_CTX_BUCKET / (GL_ATT_TPS_GLOBAL * 32) + 1; }
+static int gl_att_ns(int bucket) { return gl_gsplit_of(bucket * GL_CTX_BUCKET / 32) + 1; }
 static void gl_load(GModel *m, const char *path) {
     if (gguf_open(&m->g, path)) exit(1);
     if (gguf_int(&m->g, "muse-glimmer.block_count", 0) != GL_NL || gguf_int(&m->g, "muse-glimmer.embedding_length", 0) != GL_HID ||
@@ -136,7 +136,7 @@ static void gl_buffers(GModel *m) {
     m->y = dalloc((size_t)R * GL_HID * 4);
     m->qkvg = dalloc((size_t)R * GL_QKVG * 4);
     m->qh = dalloc((size_t)R * GL_QD * 2);
-    size_t pd = (size_t)(m->max_ctx / (GL_ATT_TPS_GLOBAL * 32) + 2) * MAXT, pp = (size_t)m->chunk;
+    size_t pd = (size_t)(gl_att_ns_max(m) + 1) * MAXT, pp = (size_t)m->chunk;
     m->wgraph = calloc((size_t)(m->max_ctx / GL_CTX_BUCKET + 2) * (MAXT + 1), sizeof(cudaGraphExec_t));
     m->part = dalloc((pd > pp ? pd : pp) * GL_NH * (GL_HD + 2) * 4);
     m->gu = dalloc((size_t)MAXT * 2 * GL_FF * 4);
@@ -486,7 +486,7 @@ static void gl_forward(GModel *m, int T, int pf) {
         GP("qk_prep", gl_qk_prep(m->qkvg, 0, L->q_norm, L->k_norm, m->pos, L->local, L->K, L->V, L->ring, 0, m->qh, T,
                                  pf ? none : gl_pf(L->wo, 0, pf_mb[0]), st));
         // decode: split the keys (a local layer has at most GL_WIN + T - 1 of them); prefill: the chunk's rows fill the GPU
-        int ns = pf ? 1 : L->local ? GL_ATT_SPLIT_LOCAL : m->att_ns, tps = pf ? 1 << 24 : L->local ? GL_ATT_TPS_LOCAL : GL_ATT_TPS_GLOBAL;
+        int ns = pf ? 1 : L->local ? GL_ATT_SPLIT_LOCAL : m->att_ns, tps = pf ? 1 << 24 : L->local ? GL_ATT_TPS_LOCAL : 0;
         if (att_ref) GP("attention", gl_attention_ref(m->qh, L->K, L->V, L->ring, m->pos, L->local, m->part, m->qkvg, m->xq, NULL, T, st));
         else GP(L->local ? "attn_local" : "attn_global", gl_attention(m->qh, L->K, L->V, L->ring, m->pos, L->local, ns, tps, m->part, m->qkvg, m->xq,
                                                                       NULL, T, pf ? none : gl_pf(L->wgu, 0, pf_mb[1]), st));
@@ -536,11 +536,11 @@ static void gl_forward_nv(GModel *m, int T, int pf) {
         if (pf) GP("qkvg", gn_gemmh(L->nqkvg, m->xh, T, m->qkvg, GL_QKVG, st));
         else GP("qkvg", gn_gemvf(L->nqkvg, m->xf, GL_HID, T, m->qkvg, GL_QKVG, qys, st));
         GP("qk_prep", gl_qk_prep(m->qkvg, qys, L->q_norm, L->k_norm, m->pos, L->local, L->K, L->V, L->ring, L->kv4, m->qh, T, none, st));
-        const int ns = pf ? 1 : L->local ? GL_ATT_SPLIT_LOCAL : m->att_ns, tps = pf ? 1 << 24 : L->local ? GL_ATT_TPS_LOCAL : GL_ATT_TPS_GLOBAL;
+        const int ns = pf ? 1 : L->local ? GL_ATT_SPLIT_LOCAL : m->att_ns, tps = pf ? 1 << 24 : L->local ? GL_ATT_TPS_LOCAL : 0;
         if (pf && !att_ref) GP(L->local ? "attn_local" : "attn_global", gl_pf_attention(m->qh, L->K, L->V, L->ring, L->kv4, m->pos, L->local, m->part, T, m->pa_cnt, st));
         else GP(L->local ? "attn_local" : "attn_global", gl_attn_splits(m->qh, L->K, L->V, L->ring, L->kv4, m->pos, L->local, ns, tps, m->part, T, none, st));
         if (pf) GP("merge", gl_merge_h(m->part, ns, m->qkvg, qys, m->xh, T, st));
-        else GP("merge", gl_merge_f(m->part, ns, m->qkvg, qys, m->xf, T, st));
+        else GP("merge", gl_merge_f(m->part, ns, m->pos, L->local, tps, m->qkvg, qys, m->xf, T, st));
         if (pf) GP("o_proj", gn_gemmh(L->no, m->xh, T, m->y, GL_HID, st));
         else GP("o_proj", ny = gn_gemvf(L->no, m->xf, GL_QD, T, m->y, GL_HID, yys, st));
         GP("norms", gl_add_norm_out(m->h, m->y, ny, yys, L->post_attn_norm, L->ffn_norm, o4, T, none, st));

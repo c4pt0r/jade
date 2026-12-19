@@ -441,8 +441,9 @@ __global__ void __launch_bounds__(256) gl_attn_k(const __half *q, const __half *
     // (j tps + tps - 1). A row's partition then depends on its position only, not on the window it is computed in
     // (its width T or first row): every window gives a row the same bits, so a speculative pass verifies exactly what
     // a one-row step would have computed. The block's splits start at the group of its first tile.
-    const int tlo = lo / AT_KT, thi = hi / AT_KT, sg = tlo / tps + s;
-    const int kbeg = max(tlo, sg * tps), kend = min(thi + 1, sg * tps + tps);
+    // (tps = 0: the global layers' growing groups, gl_gsplit_*)
+    const int tlo = lo / AT_KT, thi = hi / AT_KT, sg = (tps ? tlo / tps : gl_gsplit_of(tlo)) + s;
+    const int kbeg = max(tlo, tps ? sg * tps : gl_gsplit_start(sg)), kend = min(thi + 1, tps ? sg * tps + tps : gl_gsplit_start(sg + 1));
     const int t = t0 + w;
     const bool valid = t < T;
     const int pt = p0 + t, lt = local ? max(0, pt - (GL_WIN - 1)) : 0;
@@ -595,6 +596,69 @@ __global__ void __launch_bounds__(128) gl_merge_k(const float *part, int NS, int
     if (oh) oh[(int64_t)t * GL_QD + h * GL_HD + d] = __float2half_rn(v);
     quant32(v, xq, t, GL_QD, h * GL_HD + d);
 }
+// The decode merge for many splits: block (row t, head h), 8 warps; warp w takes the splits whose absolute group index
+// (the attention block's first group sg0 + s, gl_attn_k's partition) is w mod 8, in increasing order, two passes (its
+// maximum, then the weighted sum); lane l holds dimensions 4l .. 4l + 3. The 8 warps' partials are combined in warp
+// order by warp 0, which applies the gate and writes the row's 128 values as fp32 (out), fp16 (oh) or int8 (xq).
+// Every split lands in the same warp at the same place in its order whatever the window: width-invariant.
+__global__ void __launch_bounds__(256) gl_merge2_k(const float *part, int NS, int T, const int *pos, int local, int tps, const float *qkvg,
+                                                  int64_t gys, QX xq, float *out, __half *oh) {
+    __shared__ float4 snum[8][WARP];
+    __shared__ float2 sml[8];
+    PDL_ENTRY();
+    const int t = blockIdx.x, h = blockIdx.y, w = threadIdx.x / WARP, lane = threadIdx.x % WARP;
+    // the attention block's first split group (gl_attn_k: 8 rows a block)
+    const int t0 = t / 8 * 8, lo = local ? max(0, *pos + t0 - (GL_WIN - 1)) : 0, tlo = lo / AT_KT;
+    const int sg0 = tps ? tlo / tps : gl_gsplit_of(tlo);
+    const float *pt = part + ((int64_t)t * GL_NH + h) * (GL_HD + 2);
+    const int64_t ss = (int64_t)T * GL_NH * (GL_HD + 2);
+    const int s1 = ((w - sg0) % 8 + 8) % 8;   // the first split of warp w
+    float M = -INFINITY;
+    for (int s = s1; s < NS; s += 8) {
+        const float2 ml = *(const float2 *)(pt + s * ss + GL_HD);
+        if (ml.y > 0.f) M = fmaxf(M, ml.x);
+    }
+    float4 num = make_float4(0.f, 0.f, 0.f, 0.f);
+    float den = 0.f;
+    for (int s = s1; s < NS; s += 8) {
+        const float2 ml = *(const float2 *)(pt + s * ss + GL_HD);
+        if (ml.y > 0.f) {
+            const float wgt = exp2f(ml.x - M) * ml.y;
+            const float2 a = *(const float2 *)(pt + s * ss + 4 * lane), b = *(const float2 *)(pt + s * ss + 4 * lane + 2);
+            num.x += wgt * a.x; num.y += wgt * a.y; num.z += wgt * b.x; num.w += wgt * b.y;
+            den += wgt;
+        }
+    }
+    snum[w][lane] = num;
+    if (lane == 0) sml[w] = make_float2(M, den);
+    __syncthreads();
+    if (w) return;
+    float Mx = -INFINITY;
+#pragma unroll
+    for (int k = 0; k < 8; k++) if (sml[k].y > 0.f) Mx = fmaxf(Mx, sml[k].x);
+    float4 n = make_float4(0.f, 0.f, 0.f, 0.f);
+    float d = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; k++)
+        if (sml[k].y > 0.f) {
+            const float f = exp2f(sml[k].x - Mx);
+            const float4 a = snum[k][lane];
+            n.x += f * a.x; n.y += f * a.y; n.z += f * a.z; n.w += f * a.w;
+            d += f * sml[k].y;
+        }
+    const float *gp = qkvg + (int64_t)t * GL_QKVG + GL_GOFF + h * GL_HD + 4 * lane;
+    float4 g = ld4(gp);
+    if (gys) g = add4(g, ld4(gp + gys));
+    const float4 v = make_float4(n.x / d / (1.f + __expf(-g.x)), n.y / d / (1.f + __expf(-g.y)), n.z / d / (1.f + __expf(-g.z)),
+                                 n.w / d / (1.f + __expf(-g.w)));
+    const int64_t o = (int64_t)t * GL_QD + h * GL_HD + 4 * lane;
+    if (out) *(float4 *)(out + o) = v;
+    if (oh) {
+        const __half2 lo2 = __floats2half2_rn(v.x, v.y), hi2 = __floats2half2_rn(v.z, v.w);
+        *(uint2 *)(oh + o) = make_uint2(*(const uint32_t *)&lo2, *(const uint32_t *)&hi2);
+    }
+    if (xq.q) quant4(v, xq, t, GL_QD, h * GL_HD + 4 * lane);
+}
 // tps: 32-key tiles per split (a split group's size; nsplit groups from the block's first one must cover its keys)
 extern "C" void gl_attention(const void *qh, const void *Kc, const void *Vc, int ring, const int *pos, int local, int nsplit, int tps,
                              float *part, const float *qkvg, QX xq, float *out, int T, GlPf pf, cudaStream_t st) {
@@ -602,7 +666,10 @@ extern "C" void gl_attention(const void *qh, const void *Kc, const void *Vc, int
     const int nw = 8;
     launch(gl_attn_k, dim3(nsplit, GL_NKV, (T + nw - 1) / nw), dim3(nw * WARP), st, (const __half *)qh, (const __half *)Kc,
            (const __half *)Vc, ring, 0, pos, local, tps, part, T, pf);
-    launch(gl_merge_k, dim3(T, GL_NH), dim3(GL_HD), st, (const float *)part, nsplit, T, qkvg, (int64_t)0, xq, out, (__half *)NULL);
+    if (nsplit > 1)
+        launch(gl_merge2_k, dim3(T, GL_NH), dim3(256), st, (const float *)part, nsplit, T, pos, local, tps, qkvg, (int64_t)0, xq, out,
+               (__half *)NULL);
+    else launch(gl_merge_k, dim3(T, GL_NH), dim3(GL_HD), st, (const float *)part, nsplit, T, qkvg, (int64_t)0, xq, out, (__half *)NULL);
 }
 extern "C" void gl_attn_splits(const void *qh, const void *Kc, const void *Vc, int ring, int kv4, const int *pos, int local, int nsplit,
                                int tps, float *part, int T, GlPf pf, cudaStream_t st) {
@@ -645,9 +712,10 @@ __global__ void __launch_bounds__(1024) gl_merge_h_k(const float *part, int NS, 
     row_out<32, 1>(&v, &c, go, t, GL_QD);
 }
 // the merge into unscaled fp16 rows (decode windows of the NVFP4 path); gys: the gate's second partial (0: none)
-extern "C" void gl_merge_f(const float *part, int nsplit, const float *qkvg, int64_t gys, uint16_t *out, int T, cudaStream_t st) {
+extern "C" void gl_merge_f(const float *part, int nsplit, const int *pos, int local, int tps, const float *qkvg, int64_t gys, uint16_t *out,
+                           int T, cudaStream_t st) {
     const QX none = {NULL, NULL, NULL};
-    launch(gl_merge_k, dim3(T, GL_NH), dim3(GL_HD), st, part, nsplit, T, qkvg, gys, none, (float *)NULL, (__half *)out);
+    launch(gl_merge2_k, dim3(T, GL_NH), dim3(256), st, part, nsplit, T, pos, local, tps, qkvg, gys, none, (float *)NULL, (__half *)out);
 }
 extern "C" void gl_merge_h(const float *part, int nsplit, const float *qkvg, int64_t gys, XH o, int T, cudaStream_t st) {
     launch(gl_merge_h_k, dim3(T), dim3(1024), st, part, nsplit, T, qkvg, gys, o);
