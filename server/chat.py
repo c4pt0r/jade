@@ -15,7 +15,7 @@ from array import array
 import sys
 import random
 import threading
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -32,6 +32,7 @@ IMAGE_PAD_ID = 248056                       # <|image_pad|>: one per image in th
 CTX_SLACK = 16                              # the engine stops once host_pos + MAXT reaches the context
 SHARED_RECENT = 8                           # system prefixes remembered for their common part with a new one
 SHARED_MIN = 256                            # a shared prefix this short is not worth a checkpoint
+SEG_CACHE_BYTES = 128 << 20                 # segment ids kept for the next request of a conversation (estimated bytes)
 
 
 def _byte_decoder() -> dict[str, int]:
@@ -45,6 +46,12 @@ def _byte_decoder() -> dict[str, int]:
             cs.append(256 + n)
             n += 1
     return {chr(c): b for b, c in zip(bs, cs)}
+
+
+def _seg_bytes(key, ids) -> int:
+    """What a segment cache entry holds, roughly: its text (up to 4 bytes a character), its ids (an int object and a
+    tuple slot each) and the entry's own overhead (key tuple, value tuple, dict slot)."""
+    return 4 * len(key[1]) + 36 * len(ids) + 300
 
 
 class Tokenizer:
@@ -65,6 +72,9 @@ class Tokenizer:
             self.bytes[t["id"]] = t["content"].encode("utf-8")
             self.controls.append(t["content"])
         self.literals = qt.literal_tags(self.controls)
+        self.seg_cache: OrderedDict = OrderedDict()      # (allow_special, text) -> ids: segments tokenize alone, so
+        self.seg_cache_bytes = 0                         # a conversation's earlier turns need not be tokenized again
+        self.seg_lock = threading.Lock()
 
     def encode(self, text: str, plain=()) -> list[int]:
         """`text` with control-token text read as tokens, except inside the (start, end) spans of `plain`."""
@@ -85,15 +95,35 @@ class Tokenizer:
         return [t for ids in self.encode_each(segs) for t in ids]
 
     def encode_each(self, segs) -> list[list[int]]:
-        """The ids of each segment, tokenized on its own (an empty segment has none)."""
+        """The ids of each segment, tokenized on its own (an empty segment has none). Segments seen recently come from
+        a cache: a conversation resends all its earlier turns with every request."""
         segs = list(segs)
-        special = [k for k, s in enumerate(segs) if s.text and s.allow_special]
-        data = [k for k, s in enumerate(segs) if s.text and not s.allow_special]
-        out: list[list[int]] = [[]] * len(segs)
+        out: list = [()] * len(segs)
+        miss = []
+        with self.seg_lock:
+            for k, s in enumerate(segs):
+                if s.text:
+                    ids = self.seg_cache.get((s.allow_special, s.text))
+                    if ids is None:
+                        miss.append(k)
+                    else:
+                        self.seg_cache.move_to_end((s.allow_special, s.text))
+                        out[k] = ids
+        special = [k for k in miss if segs[k].allow_special]
+        data = [k for k in miss if not segs[k].allow_special]
         for tok, idx in ((self.tok, special), (self.plain, data)):
             if idx:
                 for k, enc in zip(idx, tok.encode_batch([segs[k].text for k in idx], add_special_tokens=False)):
-                    out[k] = enc.ids
+                    out[k] = tuple(enc.ids)
+        if miss:
+            with self.seg_lock:
+                for k in miss:
+                    key = (segs[k].allow_special, segs[k].text)
+                    if key not in self.seg_cache:
+                        self.seg_cache[key] = out[k]
+                        self.seg_cache_bytes += _seg_bytes(key, out[k])
+                while self.seg_cache_bytes > SEG_CACHE_BYTES and self.seg_cache:
+                    self.seg_cache_bytes -= _seg_bytes(*self.seg_cache.popitem(last=False))
         return out
 
     def token_bytes(self, t: int) -> bytes:
