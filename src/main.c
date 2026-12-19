@@ -4,6 +4,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "glimmer.h"
 #include "jade.h"
 
 static const char *usage =
@@ -12,6 +13,7 @@ static const char *usage =
     "  (or the systemd unit) starts the server, which starts `jade --serve` and talks to it over stdin / stdout.\n"
     "  -m DIR            data directory with the weights (default $JADE_DATA, else ~/jade-data)\n"
     "  -h, --help        this help; --help-dev lists the developer modes\n"
+    "  --model FILE.gguf another model by its GGUF architecture (muse-glimmer: docs/GLIMMER.md)\n"
     "settings: docs/ENV.md\n";
 
 // Developer modes (benches, quality checks): docs/DEVELOPMENT.md and docs/BENCHMARKING.md
@@ -212,6 +214,13 @@ int main(int argc, char **argv) {
     // every kernel loaded at start: a lazy load at a kernel's first launch can wait for the device to drain, so one first
     // used in the middle of a prompt (the drafter's context) stalled the prefill's queued chunks (~18 ms on a cold 30K)
     setenv("CUDA_MODULE_LOADING", "EAGER", 0);
+    // --model FILE.gguf: the model path its GGUF architecture names (only muse-glimmer so far); without it, Qwen4
+    for (int i = 1; i + 1 < argc; i++)
+        if (!strcmp(argv[i], "--model")) {
+            if (glimmer_gguf(argv[i + 1])) return glimmer_main(argc, argv);
+            fprintf(stderr, "%s: not a GGUF of a supported architecture (muse-glimmer)\n", argv[i + 1]);
+            return 1;
+        }
     const char *dir_arg = NULL;
     const char *ids_arg = NULL;
     int n_gen = 128, dump = 0, do_ppl = 0, spec = 0;
