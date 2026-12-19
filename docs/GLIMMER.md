@@ -1,13 +1,19 @@
 # Muse Glimmer 1.5 in jade
 
-Phase 1 of serving Meta's Muse Glimmer 1.5 (30B dense) on the RTX 5090: a correct, reasonably efficient forward pass
-with a batched prefill, validated against a fp32 reference and against llama.cpp on the same weights. The goal of the
-later phases is single-user throughput above vLLM and llama.cpp (decode think / chat / edit 234 / 165 / 354 tok/s,
-TTFT 4K 380 ms, 16K 1.63 s, 64K 8.35 s, the best of the three engines on `~/glimmer/bench/glimmer_bench.py`).
+Serving Meta's Muse Glimmer 1.5 (30B dense) on the RTX 5090, single user. The goal: throughput above vLLM, llama.cpp
+and Meta's muse-inference (decode think / chat / edit 234 / 165 / 354 tok/s, TTFT 4K 380 ms, 16K 1.63 s, 64K 8.35 s:
+the best of the three on `~/glimmer/bench/glimmer_bench.py`).
+
+- Phase 1: a correct forward with a batched prefill, validated against a fp32 reference and llama.cpp (sections 1-6).
+- Phase 2: serving, the DFlash-2 drafter and verify windows that cost little more than one row (sections 7-9). The
+  decode targets are beaten through the server: **273 / 181 / 414 tok/s** (section 10).
+- Phase 3: prefill (section 12).
 
     jade --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --ids @prompt.ids -n 256      # greedy, ids in, text out
     jade --model ... --ids @text.ids --ppl                                           # perplexity, llama-perplexity's way
     jade --model ... --ids @prompt.ids --dump                                        # last row's logits
+    jade --model ... --draft dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --spec --ids @prompt.ids -n 400   # speculative
+    JADE_FAMILY=glimmer JADE_ENGINE_CMD="jade --model ... --draft ... --serve" server/run.sh   # the OpenAI server
 
 ## 1. The model
 
@@ -43,22 +49,23 @@ bit-identical to the build before the Glimmer path, plain and speculative).
 |---|---|
 | `src/glimmer.h` | the model's constants, `GModel` / `GLayer`, the kernel interface |
 | `src/glimmer.c` | GGUF load, the forward (decode window and prefill chunk), logits, `--ppl`, the CLI |
-| `src/glimmer_kernels.cu` | embedding, fused norms + int8 quantization, QK prep + RoPE + K/V write, attention, merge + gate, softcap, NLL |
+| `src/glimmer_kernels.cu` | embedding, fused norms + int8 quantization, QK prep + RoPE + K/V write, attention, merge + gate, softcap, NLL; the drafter's kernels |
+| `src/glimmer_gemv.cu` | `gl_gemv`: the decode windows' Q4_K GEMV (tensor cores, TMA, persistent; section 7) |
+| `src/glimmer_draft.c` | the DFlash-2 drafter: load, context K/V, the draft graph (section 8) |
+| `src/glimmer_serve.c` | `--serve`: protocol v1, prefix checkpoints (section 9) |
+| `server/glimmer_chat.py` | the OpenAI server's Glimmer chat format: template, tokenizer, channels, ATEM tool calls (section 9) |
+| `tools/glimmer_bench_ids.py` | the bench's 12 decode prompts rendered to `.ids` for `--spec` runs |
 | `tools/glimmer_compare.py` | a run against the fp32 references (norms, residuals, logits, top-1, KL), optionally next to another engine |
 | `tools/glimmer_llama_logits.cpp` | llama.cpp's logits for the same token ids, for that comparison |
 | `tools/glimmer_q4k_reference.py` | the fp32 forward with the GGUF's own Q4_K weights dequantized (section 6) |
 
 Shared with the Qwen4 path, unchanged: the GGUF reader and `mat_from` (weights stay in their GGUF formats on the
 device), the int8 activation format `QX` (a scale per 32 columns and the sums per 16 that Q4_K's mins need), the
-decode GEMVs `k_gemv` (dp4a; tensor cores from 5 rows) with their identity plans, the prefill GEMMs `k_pf_gemm` and
-`k_pf_gemm_swiglu` (int8 `mma.sync` over Q4_K with TMA staging), `k_quant_x`, `k_argmax`, the PDL launch convention
-and CUDA-graph capture. Every Glimmer matrix has K = 4096, 6656 or 19968, a multiple of 256, so all of them run on
-these kernels as they are. The model-specific parts are the ~10 small kernels of `glimmer_kernels.cu`.
-
-The Qwen4 `Model` struct, `forward.c` and the drafters are not shared: they are written around Qwen4's hyper-connections,
-DeltaNet and MoE, and nothing in them carries over except the patterns. What phase 2 will share next: the serve loop
-and protocol (`serve.c`), the prompt-lookup drafter and the window policy (`policy.c`, model-agnostic), the sampler
-(`k_sample`, which takes the vocabulary size).
+prefill GEMMs `k_pf_gemm` and `k_pf_gemm_swiglu` (int8 `mma.sync` over Q4_K with TMA staging), `k_gemv` (the drafter's
+Q8_0 selector projection), `k_quant_x`, `k_argmax`, `k_sample` (it takes the vocabulary size), the drafter's top-k
+(`k_df_topk`), the prompt-lookup drafter and the window policy (`policy.c`), the serve protocol and the Python server,
+the PDL launch convention and CUDA-graph capture. The Qwen4 `Model` struct, `forward.c` and its drafter are not shared:
+they are written around Qwen4's hyper-connections, DeltaNet and MoE.
 
 ### One forward for both paths
 
@@ -67,25 +74,25 @@ and protocol (`serve.c`), the prompt-lookup drafter and the window policy (`poli
     embed (Q4_K row, weightless RMSNorm)                       gl_embed
     x = norm(h) * w_attn -> int8                               gl_norm_quant
     per layer:
-      [q k v gate] = x . W_qkvg            (8704 rows)         k_gemv / k_pf_gemm
+      [q k v gate] = x . W_qkvg            (8704 rows)         gl_gemv / k_pf_gemm
       QK-norm, RoPE (local), K/V -> cache, q -> fp16           gl_qk_prep
       attention, merge splits, * sigmoid(gate) -> int8         gl_attention
-      y = a . W_o                                              k_gemv / k_pf_gemm
+      y = a . W_o                                              gl_gemv / k_pf_gemm
       h += norm(y) * w_post_attn; x = norm(h) * w_ffn -> int8  gl_add_norm_quant
-      decode:  gu = x . [W_gate; W_up]; silu(g) * u -> int8    k_gemv, k_quant_x
+      decode:  gu = x . [W_gate; W_up]; silu(g) * u -> int8    gl_gemv, gl_swiglu_quant
       prefill: the same with SwiGLU + int8 in the epilogue     k_pf_gemm_swiglu
-      y = . W_down                                             k_gemv / k_pf_gemm
+      y = . W_down                         (3 K slices)        gl_gemv / k_pf_gemm
       h += norm(y) * w_post_ffn; x = norm(h) * w_next -> int8  gl_add_norm_quant
-    logits = softcap(x . lm_head), argmax                      k_gemv, gl_softcap, k_argmax
+    logits = softcap(x . lm_head), sampling                    gl_gemv, gl_softcap, k_sample
 
 10 launches a layer (`gl_attention` is two), 524 a step. A decode window (T <= 16) uses the GEMVs; a prefill chunk (up to 4096 rows by default)
 the GEMMs. Everything between the matmuls is the same kernels on both paths, and the residual stays fp32.
 
 **Decode windows.** jade's verify-window design carries over and is simpler here: the model has no recurrent state, so a
 window writes its K/V rows at their positions and a rejected draft is simply overwritten by a later window; "commit" is
-the position advancing. The attention kernel takes its key ranges and split sizes from `*pos` on the device, so one
-captured graph per window width serves every position (the plain decode loop captures T = 1 once). Windows of 1..16
-rows are already supported by every kernel; phase 2 adds the drafters and the policy.
+the position advancing. The kernels take their positions from `*pos` on the device, so one captured graph per window
+width serves every position of a 4096-token context bucket (the global layers' attention grid is sized per bucket).
+Phase 2's window graph also computes the drafter's taps and context K/V (section 8) and samples every row.
 
 **Prefill.** Chunks of `GLIMMER_PF_CHUNK` (4096) rows, in order, each a full forward at its position with the GEMMs;
 attention reads the K/V written by earlier chunks and by the chunk itself. Correctness first: one lane, no overlap
@@ -96,11 +103,13 @@ all scored rows, in GEMMs of 512).
 
 `gl_attn_k`: block = (key split, K/V head, up to 8 rows); warp = one row = the 16 query heads of that K/V head for one
 token, which is exactly one m16 tile of `mma.sync.m16n8k16` (fp16 in, fp32 accumulate), and all 16 rows share the
-token's mask. Per 32-key tile staged in shared memory once for the block: S = Q K^T, mask and scale into the log2
-domain, online softmax (FlashAttention-2: P stays in registers and becomes the A fragments of P V; V's fragments come
-from `ldmatrix.trans`). Splits write normalized partials with their max and sum; `gl_merge_k` combines them, applies
-the sigmoid gate and quantizes for `o_proj`. Decode uses 64 splits for local layers and 256 for global ones. A scalar
-fp32 kernel (`GLIMMER_ATT_REF=1`) is kept for A/B checks.
+token's mask. Per 32-key tile staged in shared memory once for the block (cp.async, one tile ahead): S = Q K^T, mask
+and scale into the log2 domain, online softmax (FlashAttention-2: P stays in registers and becomes the A fragments of
+P V; V's fragments come from `ldmatrix.trans`). Splits write normalized partials with their max and sum; `gl_merge_k`
+combines them, applies the sigmoid gate and quantizes for `o_proj`. Tiles and splits sit at absolute key positions
+(tile k = keys 32k ..; a decode split = 2 tiles on local layers, 8 on global ones), so a row's arithmetic depends on
+its position only, never on the window it is computed in (section 5). A scalar fp32 kernel (`GLIMMER_ATT_REF=1`) is
+kept for A/B checks.
 
 ## 3. Weight format: the official Q4_K GGUF now, NVFP4 later
 
@@ -156,10 +165,17 @@ context). That leaves room for a 256K context or the drafter, not both at fp16 K
 
 ## 5. Determinism
 
-As in the Qwen4 path: no float atomics, every reduction in a fixed order, split counts that depend only on the
-position. Two runs of the same prompt give bit-identical logits, on the prefill path and on the window path
-(`GLIMMER_PREFILL=0`). The two paths differ from each other by rounding (different kernels), as Qwen4's window widths
-do.
+As in the Qwen4 path: no float atomics, every reduction in a fixed order. Two runs of the same prompt give bit-identical
+logits, on the prefill path and on the window path (`GLIMMER_PREFILL=0`); the two paths differ from each other by
+rounding (different kernels).
+
+Unlike Qwen4's, Glimmer's decode windows are **width-invariant**: a row computes the same bits whether it is the only
+row of a window or one of 16, and wherever in the window it sits. Every kernel between the matmuls works per row;
+`gl_gemv` accumulates a token's sums in the same order for any width (its 8- and 16-row variants differ only in which
+tokens they hold); attention's tiles and splits are at absolute key positions. So speculative decoding verifies exactly
+what plain one-row decoding computes, and **greedy speculative output equals plain greedy output bit for bit** (as
+does seeded sampling: a row draws with the uniform of (seed, position)). Checked through the server on the bench's 12
+decode prompts and 4 sampled requests: identical text with and without speculation (section 10).
 
 ## 6. Validation
 
@@ -236,79 +252,154 @@ channel, ends it with `<|eom|>`, answers in `to=user` and stops at `<|eot|>`. Pr
 `~/glimmer/jade/chat_*.ids`, `gen_chat_*.txt` (a two-sentence GIL explanation, a 5-7-5 haiku with syllable counting, a
 C linked-list reversal, three sentences on the Great Wall in Chinese).
 
-## 7. Speed (phase 1)
+## 7. Cheap verify windows (phase 2)
 
-RTX 5090, commit 6f6ad4f, from the CLI (`--ids`, greedy, no drafter; the bench harness needs the server, phase 2).
-Decode: 256 tokens after a prompt of the given length; prefill: the whole prompt, cold.
+A dense 30B step reads 14.9 GB of Q4_K weights, so a verify window of T rows should cost what one row costs; the
+bandwidth floor is ~8.3 ms (1.79 TB/s). Window cost (`GLIMMER_TBENCH`: forward + head of T rows as one graph, 363-token
+context, median of 20-30; "with drafter" adds the drafter's context K/V, as the serve loop runs it):
 
-| | jade phase 1 | llama.cpp (no draft) | best engine (target) |
-|---|---|---|---|
-| decode T=1, short context | 77.6 tok/s | 90 | 234 / 165 / 354 think / chat / edit (with drafts) |
-| decode at 4K / 16K / 64K context | 76.1 / 73.9 / 67.8 | | |
-| prefill 4K (TTFT) | 4.77k tok/s (0.86 s) | 4.4k (0.94 s) | 380 ms |
-| prefill 16K | 4.43k tok/s (3.70 s) | 4.5k (3.67 s) | 1.63 s |
-| prefill 64K | 3.69k tok/s (17.8 s) | 4.1k (15.9 s) | 8.35 s |
+| T | 1 | 2 | 4 | 6 | 8 | 10 | 12 | 14 | 16 |
+|---|---|---|---|---|---|---|---|---|---|
+| phase 1 (jade's `k_gemv`) | 12.88 | 13.91 | 18.87 | 20.19 | 21.69 | 24.05 | 25.71 | 27.66 | 29.64 |
+| + `gl_gemv` | 12.07 | 12.07 | 12.33 | 12.67 | 13.14 | 13.79 | 14.42 | 14.97 | 15.47 |
+| + row kernels, RoPE table, splits, cp.async | **9.95** | 9.95 | 10.24 | 10.59 | **11.05** | 11.71 | 11.97 | 12.31 | **12.57** |
+| with drafter (the policy's table) | 10.07 | 10.08 | 10.38 | 10.71 | 11.18 | 11.83 | 12.10 | 12.46 | 12.75 |
 
-Where a decode step goes (`GLIMMER_PROF=1`, short context, GPU time by events; the graph runs the step in 12.9 ms):
+At 16K context: 10.25 / 11.40 / 13.27 ms (T = 1 / 8 / 16). The plain decode loop (one row a pass) runs at ~97 tok/s
+through the server, against llama.cpp's 90 and vLLM's 82 without drafts.
 
-| group | ms | |
+**`gl_gemv` (`glimmer_gemv.cu`).** jade's generic GEMVs were the cost: the dp4a kernel issues another set of loads per
+activation row, the tensor-core one loads fragments straight from global memory (8 rows x 32 bytes an instruction,
+L1-bound), and K = 19968 (down) had no tensor-core path. `gl_gemv` follows the Qwen4 path's `gemv_mmp_k` for Q4_K:
+tokens in M (`mma.sync m16n8k32 s8`, A = 16 activation rows, B = 8 weight rows), persistent blocks (one per SM) that
+bulk-copy their 8-row tiles into shared memory two ahead (TMA + mbarrier), the first two before the grid-dependency
+wait. The K range is cut into slices of 26 super-blocks (6656 columns; or all 4096): 13 warps, each owning 2
+super-blocks, keep their activation fragments in registers for the whole kernel, the activations' per-32 scales and
+sums sit in shared memory; a Q4_K chunk of 32 columns is one mma, scaled by dx * d * sc and corrected by dmin * m *
+sum(x). Down (3 slices) and the drafter's fc (5) write partial outputs that their consumer adds in slice order.
+Validated: KL against the Q4_K reference 7.8e-4 (p64) / 2.1e-4 (p2304), as phase 1's path.
+
+**The small kernels.** `GLIMMER_SKIP` (drop a kernel group, measure the graph) showed 2.1 - 2.9 ms of a window in the
+kernels between the GEMVs, 1.07 ms of it in the 104 add-norm kernels (7.7 us each, vs a 0.46 us launch floor): four
+dependent memory round trips (y, then h after a block reduction, then the weights, then a shuffle-heavy quantization).
+Now every row kernel loads all it needs in one round trip (the weights before the PDL wait), holds float4 columns
+and quantizes in 8-lane groups (3.0 us). QK prep took its RoPE angles from double-precision sincos inline (1/64 rate on
+this GPU: 8.5 us a launch at T = 8); a table filled once with the same arithmetic gives the same bits. Local-layer
+attention splits shrank to 64 keys, K/V tiles are staged one ahead with cp.async, and the small kernels before each
+GEMV prefetch its first rows into L2 (`GLIMMER_PF`, ~0.1 ms).
+
+What is left above the floor (T = 1 / 8 / 16 at short context): attention 0.34 / 0.86 / 1.04 ms, the other small
+kernels ~0.4 ms, and the GEMVs' fixed cost per launch (260 launches; a 16-row window also pays ~0.9 ms for every
+block re-reading the 16 activation rows from L2, `gl_gemv`'s 16-row variant). Tried and dropped: an L2 prefetch of the
+tiles past the shared-memory stages inside `gl_gemv` (slower at every depth), deeper local splits (1 tile) or shallower
+global ones (4 tiles: faster at short context, slower at 16K).
+
+## 8. DFlash-2 (phase 2)
+
+`Muse-Glimmer-1.5-30B-assistant`, from `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (the QAT INT4 drafter as Q4_K;
+its conv and selector projections BF16, requantized at load: conv kernel projections to Q4_K for `gl_gemv`, acceptance
+unchanged against Q8_0; the selector's hidden projection to Q8_0). The computation follows vLLM's `qwen3_dflash2.py`
+and llama.cpp's `dflash2.cpp`, which agree:
+
+- **Taps**: the target's residual after layers 1, 13, 25, 37, 49 (0-based). The GGUF's `dflash.target_layers` [2, 14,
+  26, 38, 50] are the *inputs* of those layers (llama.cpp's `t_layer_inp`; vLLM captures `layer_idx + 1` from the
+  config's [1, 13, 25, 37, 49]). Concatenated in that order (33280 columns), int8 per 32.
+- **Context K/V** of a position: c = RMSNorm(fc . taps) * hidden_norm (`enc.output_norm`); per layer k = k_norm(rms per
+  head) of k_proj c with NeoX RoPE (theta 5e5), v = v_proj c (8 K/V heads x 128), fp16, by position mod 4096. Computed
+  for every verify row inside the window graph (one stacked [k; v] matrix of all 5 layers), and for the last 2048
+  positions of a prefill. A rejected row's entries sit at positions the next block or window writes again before any
+  draft reads them: drafts read context keys below their anchor only.
+- **Block**: the pending token and 15 mask tokens (201818) at positions p .. p + 15; the input is the target's *raw*
+  token row (the drafter shares the embedding module, not the target's weightless norm). 5 layers of the target's
+  width (32 query / 8 K/V heads, SwiGLU 19968), each sub-block wrapped in the grouped dynamic conv (2 taps, groups of
+  16, coefficients from the sub-block's normed input, row % 16 the in-block position); attention non-causal over the
+  block plus the context keys of each row's 2048-key window (tensor cores: a warp is one query head over the 16 rows).
+- **Candidates**: rows 1..15 through the target's lm_head, raw logits (no softcap or scale: the drafter config sets
+  none), top 16 each; the selector's greedy walk scores unary + <A[prev] * W_h h, B[cand]> (rank 256, prev = the anchor
+  for slot 0) and gives each slot a confidence (the pick's softmax probability over the 16).
+
+A draft is one CUDA graph, ~1.85 ms (2.2 GB of weights; the lm_head over 202048 rows is 0.48 ms of it). A reduced draft
+vocabulary was considered: Qwen4's frequency list mapped into Glimmer's vocabulary covers only 93-96% of the generated
+tokens, too many lost drafts for 0.3 ms.
+
+**The loop** (`gl_pass`): a prompt-lookup match of 8+ tokens is verified as is (`pol_lookup` sizes it); otherwise
+DFlash-2 drafts 15 and `pol_window` picks how many to verify (expected tokens per ms over the fixed cost table of
+section 7 plus the draft, confidences calibrated per request). On the chat and think prompts the policy beats every
+fixed draft count from 3 to 15.
+
+Tokens a pass (glimmer_bench.py's prompts, 400 tokens, greedy; vLLM's mean acceptance length with DFlash-2 at 15
+drafts in brackets):
+
+| | prompts | mean |
 |---|---|---|
-| FFN gate/up GEMV (39936 x 6656) | 5.35 | 1.45 TB/s |
-| FFN down GEMV (6656 x 19968) | 2.86 | 1.36 TB/s |
-| q/k/v/gate GEMV (8704 x 6656) | 1.51 | 1.12 TB/s |
-| o_proj GEMV (6656 x 4096) | 0.69 | 1.15 TB/s |
-| lm_head GEMV (202048 x 6656) | 0.47 | 1.60 TB/s |
-| norms + quantization (104 launches) | 1.16 | |
-| attention (local + global, + merge) | 0.97 + 0.72 | |
-| QK prep, SwiGLU quantization, rest | 0.47 | |
+| think | 4.35, 3.15, 3.85, 3.01 | 3.6 (3.4) |
+| chat | 1.92, 2.84, 2.48, 2.33 | 2.4 (2.3) |
+| edit | 7.02, 6.90, 4.60, 4.65 (with lookup) | 5.8 (4.4) |
 
-The weights a step reads are 14.9 GB, so the 5090's ~1.79 TB/s puts T=1 decode at ~8.3 ms (~120 tok/s). The GEMVs
-run at 1.1-1.45 TB/s; the rest (2.6 ms at short context, ~4.3 at 64K) is latency of small kernels. Prefill is at
-llama.cpp's level: the Q4_K int8 GEMMs run at ~280 TOPS, and there is no overlap between chunks yet.
+## 9. Serving (phase 2)
 
-## 8. Known gaps
+`jade --model FILE.gguf --draft DFLASH.gguf --serve` speaks protocol v1 ([serve-protocol.md](serve-protocol.md)):
+per-request sampling (`k_sample`, temperature / top-p / top-k, uniforms from (seed, position)), stop ids (always
+`<|end_of_text|>` 200001 and `<|eot|>` 200008), cancel, length and context limits, one `T` line per pass. The server
+(`JADE_FAMILY=glimmer`, `server/glimmer_chat.py`) renders the official chat template (`ref/glimmer`), maps
+`reasoning_effort` low / medium / high / xhigh to "Reasoning strength: 8 / 32 / 256 / 512" (off reads as low, as the
+bench does), and parses the reply's channels: `to=self` -> reasoning, `to=user` / `to=commentary` -> content, any other
+recipient -> an ATEM tool call (`<atem:invoke name=..>` with `<atem:parameter>`s, typed by the tool's schema). The four
+framing tokens reach the parser as marks of their own, never as text.
 
-- **No serving yet**: the engine runs from the CLI (`--ids`, greedy). The serve protocol, the OpenAI server's chat
-  template / channel parsing (`<|start|>assistant to=...`, tool calls) and sampling are phase 2.
-- **No speculative decoding**: verify windows of 1..16 rows work (the window path is validated), but there is no
-  drafter and no policy for Glimmer yet.
-- **Decode kernels are generic**: the Q4_K GEMVs reach 60-80% of bandwidth, the tensor-core GEMV for verify windows
-  falls back to dp4a at K = 19968 (`k_gemv` takes tensor cores up to K = 8192), and the decode attention runs one warp
-  per block at T = 1 (local layers launch mostly empty splits at short context).
-- **Prefill is one lane**: no wavefront between chunks, attention in one split per 8 rows, ~280 TOPS on the GEMMs.
-  TTFT at 64K is 2x the target.
+**Prefix reuse.** No recurrent state: a checkpoint is a token sequence the cache still holds, plus copies of what the
+rings forget, the 39 local layers' and the drafter's K/V of the 2048 positions below it (78 + 40 MB a slot). A slot is
+restored when its tokens are a proper prefix of the prompt, `kv[0, n)` still equals them and they were computed with
+the same prefill cuts (`kv_at`, as `serve.c`). Slots: the prompt's end and, after the reply, prompt + reply (4, LRU),
+and the server's shared prefixes (`ck=`, the end of the system turn; 3). A second turn reuses prompt + reply whole (the
+template re-renders the reply as the same ids); a new session reuses the system turn.
+
+## 10. Results (phase 2)
+
+glimmer_bench.py, unchanged, through the server (`jade-glimmer-p2c`, RTX 5090; the other engines from
+`~/glimmer/results/summary.md`):
+
+| | think | chat | edit | TTFT 4K | 16K | 64K |
+|---|---|---|---|---|---|---|
+| **jade** | **273** | **181** | **414** | 887 ms | 3.72 s | 17.37 s |
+| target (best engine) | 234 (vLLM) | 165 (vLLM) | 354 (vLLM) | 380 ms (muse) | 1.63 s (muse) | 8.35 s (muse) |
+| llama.cpp, DFlash 15 | 200 | 137 | 297 | 955 ms | 3.80 s | 16.68 s |
+| muse-inference NVFP4, DFlash 15 | 213 | 153 | 345 | 380 ms | 1.63 s | 8.35 s |
+| vLLM NVFP4, DFlash 15 | 229 | 165 | 354 | 413 ms | 1.80 s | 9.01 s |
+| jade phase 1 (CLI, no drafts) | 78 | 78 | 78 | 0.86 s | 3.70 s | 17.8 s |
+
+Decode beats all three targets (+17%, +10%, +17%). TTFT is phase 1's (prefill is phase 3's work).
+
+Quality checks:
+- greedy and seeded output identical with and without speculation, through the server: the bench's 12 decode prompts
+  (400 tokens) and 4 sampled ones (temperature 0.8, top-p 0.95, fixed seeds), 16 / 16; and in the CLI, plain vs
+  `--spec`;
+- repeatable: the same 16 requests twice, identical (a request served from a restored prefix and a fresh one too);
+- the window path against the Q4_K reference after all kernel changes: KL 8.4e-4 (p64) / 1.5e-4 (p2304), top-1 62/64
+  and 64/64;
+- the bench's code questions (`merge_intervals` with asserts, the `malloc(strlen(s))` off-by-one, the 2nd-largest order
+  per customer in SQL): correct answers; a tool call (`get_weather`) and a commentary message parse as such; a second
+  conversation turn reuses prompt + reply (359 of 378 tokens).
+
+## 11. Known gaps
+
+- **Prefill is phase 1's**: one lane, no overlap between chunks, attention in one split per 8 rows, ~280 TOPS on the
+  int8 GEMMs. TTFT is 2.3x the targets.
 - **K/V is fp16 only**: 13 KB a token, so ~1M context would not fit next to the weights; the int8 / 4-bit formats of
-  the Qwen4 path are not wired in. Prefix checkpoints are not implemented.
-- **No image input** (the mmproj GGUF is not loaded). **sm_120 only**, like the rest of jade (the 3090 runs only
-  llama.cpp, for the baselines).
+  the Qwen4 path are not wired in. Decode at long context is measured to 16K (10.25 ms a one-row window).
+- **No image or video input** (the mmproj GGUF is not loaded); the server refuses image parts.
+- **The window's remaining overhead** (section 7): attention, the 16-row GEMV's redundant activation loads, per-launch
+  costs. The draft (1.85 ms) is 0.5 ms above its weights' floor, mostly small GEMVs.
+- **sm_120 only**, like the rest of jade.
 
-## 9. Phase 2: fast decode and DFlash-2
+## 12. Phase 3: prefill, NVFP4, long context, vision
 
-Goal: beat 234 / 165 / 354 tok/s (think / chat / edit) with exact (greedy and seeded) output, in this order.
-
-1. **Serve it.** `serve.c`'s protocol loop over the Glimmer forward (one graph per window width), `k_sample` with
-   Glimmer's vocabulary, the server's template / tokenizer / channel and tool-call parsing for Glimmer's chat format,
-   the bench harness (`~/glimmer/bench/glimmer_bench.py`) against it. Prefix checkpoints are simpler than Qwen4's: no
-   recurrent state, only "the K/V below p still holds these tokens" (global caches always; local rings while no
-   later prompt wrote over them).
-2. **Make verify windows cheap.** A dense 30B step is bandwidth-bound, so a window of 8-16 rows should cost little more
-   than one row, which is what speculation needs. Measure `cost(T)` for T = 1..16 first; then a persistent TMA tensor-
-   core GEMV for Q4_K with any K (jade's `gemv_mmp_k` design, which today takes Q8_0 / Q6_K at K = 2048 / 4096), gate/up
-   with SwiGLU + int8 quantization in its epilogue (one launch instead of three), the norms fused into the GEMV
-   epilogues or prologues where the reduction allows, and a decode attention with several warps per block over the key
-   range and splits sized to the context. Aim: T=1 at ~9 ms (110 tok/s), T=8 under ~11 ms.
-3. **DFlash-2 for Glimmer.** The drafter (`Muse-Glimmer-1.5-30B-assistant`, also in the dflash GGUF as Q4_K, 1.9 GB):
-   5 layers of the target's width (hidden 6656, FFN 19968, 32 / 8 heads, sliding window), fed by the target's hidden
-   states at layers 1, 13, 25, 37, 49, a block of 16 positions (mask token 201818), a rank-256 selector over the top 16
-   candidates a position. jade's DFlash2 implementation for Qwen4 (`drafter.c`, `docs/drafters-spec.md`) is the
-   template: taps copied from the forward, context K/V only for the last 2048 positions, one graph per draft, a reduced
-   draft vocabulary for the head. A draft reads ~2 GB of weights (about 1/7 of a target step), so its cost matters:
-   Q4_K / NVFP4 weights and the same GEMVs as the target. Validate acceptance offline against the reference drafter
-   (vLLM / Muse engine) before timing it.
-4. **Prompt lookup + policy.** `policy.c` (n-gram drafts, the tokens-per-millisecond window policy with a fixed
-   measured cost table) is model-agnostic and carries over; edits should come mostly from lookup, as on Qwen4.
-5. **Then prefill**: two lanes in a wavefront, tensor-core attention with larger tiles and double buffering, and the
-   NVFP4 FFN on FP4 tensor cores (section 3) for the 2x the TTFT targets need.
-
-Rough budget for the decode targets: with ~9.5 ms windows of T = 8 and 2.5-3.5 accepted tokens a pass (DFlash-2's
-reported acceptance on chat / reasoning; more on edits via lookup), 260-370 tok/s, against 165-354 to beat.
+- **Prefill to beat TTFT 380 ms / 1.63 s / 8.35 s** (2.3x): two lanes in a wavefront as Qwen4's prefill, tensor-core
+  attention with larger tiles and double buffering, and the FFN (75% of the FLOPs) on FP4 tensor cores
+  (`kind::mxf4nvf4`, twice the int8 rate) from the NVFP4 checkpoint (FFN W4A4 as QAD-trained; activations quantized to
+  NVFP4 in the producers' epilogues). Muse's own NVFP4 engine sets the targets this way.
+- **NVFP4 weights**: a safetensors loader with the two-level scales, FP4 GEMMs, W4A16 GEMVs for the attention projections
+  (or keep Q4_K for decode: both are 4.5 bits a weight), and the NVFP4 drafter; compare KL to BF16 against Q4_K's.
+- **Long context**: int8 / 4-bit K/V for the global layers past ~256K, decode at 64K+ (attention splits per bucket),
+  the drafter's window at long context.
+- **Vision**: the mmproj GGUF (ViT-G/14, 50 layers), image rows into the prompt as Qwen4's `img=` path does.

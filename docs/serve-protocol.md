@@ -83,3 +83,14 @@ to a fresh one. `QWEN4_NOPOSTCK=1` turns the post-generation checkpoint off.
 The draft-window policy, the prompt-lookup index and the draft vocabulary start afresh with every `G`, so a request
 gives the same `T` ids whatever ran before it (greedy, or sampled with the same `seed`), in this process or a fresh
 one. How the ids split into `T` lines (passes) is part of that: it depends only on the request.
+
+## Muse Glimmer
+`jade --model FILE.gguf [--draft DFLASH.gguf] --serve` speaks the same protocol for Muse Glimmer 1.5
+([GLIMMER.md](GLIMMER.md), section 9), with these differences:
+- The engine always stops at 200001 `<|end_of_text|>` and 200008 `<|eot|>` (the end of the assistant's turn).
+- `img=` is refused (`reason=error`): no image input yet.
+- Checkpoints hold no recurrent state (the model has none), only copies of the sliding-window layers' and the
+  drafter's K/V of the 2048 positions below them; the reuse rules (tokens still in the cache, same prefill cuts,
+  `ck=` prefixes, the post-reply checkpoint) are the same. `GLIMMER_NOPOSTCK=1` turns the post-reply one off.
+- Greedy and seeded output does not depend on the drafts: every verify window computes a row's bits independently of
+  its width, so the ids equal plain one-token-a-pass decoding's (`GLIMMER_NOSPEC=1`).
