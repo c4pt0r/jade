@@ -141,8 +141,9 @@ struct GvLay {
 };
 
 // one kernel for both kinds: F4 = W4A4 (x4: NVFP4 rows), else W4A16 (xh: fp16 rows)
-template <int NW_, int CPW, bool WIDE, int S, bool F4>
-__global__ void __launch_bounds__(NW_ * WARP, 1) gn_gemv_k(NW W, XF4 x4, XH xh, int T, float *y, int64_t ldy, int64_t ys) {
+template <int NW_, int CPW, bool WIDE, int S, bool F4, bool FIN = false>
+__global__ void __launch_bounds__(NW_ * WARP, 1) gn_gemv_k(NW W, XF4 x4, XH xh, const uint16_t *xf, int64_t ldx, int T, float *y,
+                                                          int64_t ldy, int64_t ys) {
     using L = GvLay<NW_, CPW, WIDE, S>;
     constexpr int NT = L::NT;
     extern __shared__ __align__(128) uint8_t sm[];
@@ -189,10 +190,11 @@ __global__ void __launch_bounds__(NW_ * WARP, 1) gn_gemv_k(NW W, XF4 x4, XH xh, 
             a[j][3] = v1 ? *(const uint32_t *)(p1 + 16) : 0;
             const int tok = g + 8 * (t & 1);   // lanes t = 0 / 1: the scales of rows g / g + 8
             a[j][4] = t < 2 && tok < T && (WIDE || t == 0) ? *(const uint32_t *)(x4.s + (int64_t)tok * (K / 16) + cg * 4) : 0;
-        } else {
+        } else {   // fp16 rows: XH (a row scale) or, FIN, unscaled rows ldx apart (the fp32 accumulation needs no scale)
 #pragma unroll
             for (int b = 0; b < 4; b++) {
-                const uint16_t *p0 = xh.h + (int64_t)g * K + cg * 64 + 16 * b + 2 * t, *p1 = p0 + (int64_t)8 * K;
+                const int64_t lx = FIN ? ldx : K;
+                const uint16_t *p0 = (FIN ? xf : xh.h) + (int64_t)g * lx + cg * 64 + 16 * b + 2 * t, *p1 = p0 + 8 * lx;
                 a[j][4 * b + 0] = v0 ? *(const uint32_t *)p0 : 0;
                 a[j][4 * b + 1] = v1 ? *(const uint32_t *)p1 : 0;
                 a[j][4 * b + 2] = v0 ? *(const uint32_t *)(p0 + 8) : 0;
@@ -239,25 +241,26 @@ __global__ void __launch_bounds__(NW_ * WARP, 1) gn_gemv_k(NW W, XF4 x4, XH xh, 
                 float sum = 0.f;
 #pragma unroll
                 for (int k = 0; k < NW_; k++) sum += rd[(k * NT + tk) * 8 + rr];
-                y[slice * ys + tk * ldy + r] = sum * ((F4 ? x4.r : xh.r)[tk] * W.g);
+                y[slice * ys + tk * ldy + r] = sum * (FIN ? W.g : (F4 ? x4.r : xh.r)[tk] * W.g);
             }
         }
     }
     (void)rx;
 }
-template <int NW_, int CPW, bool WIDE, int S, bool F4>
-static void gv_launch(const NW &W, XF4 x4, XH xh, int T, float *y, int64_t ldy, int64_t ys, int nslice, cudaStream_t st) {
+template <int NW_, int CPW, bool WIDE, int S, bool F4, bool FIN = false>
+static void gv_launch(const NW &W, XF4 x4, XH xh, const uint16_t *xf, int64_t ldx, int T, float *y, int64_t ldy, int64_t ys, int nslice,
+                      cudaStream_t st) {
     using L = GvLay<NW_, CPW, WIDE, S>;
     static int init;
     if (!init) {
         init = 1;
-        cudaFuncSetAttribute(gn_gemv_k<NW_, CPW, WIDE, S, F4>, cudaFuncAttributeMaxDynamicSharedMemorySize, L::SMEM);
+        cudaFuncSetAttribute(gn_gemv_k<NW_, CPW, WIDE, S, F4, FIN>, cudaFuncAttributeMaxDynamicSharedMemorySize, L::SMEM);
     }
     const int nsm = gn_nsm(), ntiles = (W.rows + 7) / 8;
     int gx = nsm / nslice < 1 ? 1 : nsm / nslice;
     const int per = (ntiles + gx - 1) / gx;
     gx = (ntiles + per - 1) / per;
-    launch_smem(gn_gemv_k<NW_, CPW, WIDE, S, F4>, dim3(gx, nslice), dim3(NW_ * WARP), L::SMEM, st, W, x4, xh, T, y, ldy, ys);
+    launch_smem(gn_gemv_k<NW_, CPW, WIDE, S, F4, FIN>, dim3(gx, nslice), dim3(NW_ * WARP), L::SMEM, st, W, x4, xh, xf, ldx, T, y, ldy, ys);
 }
 // y[t][r] = W[r] . x[t] (T <= 16), W4A4: K a multiple of 6656 in slices of 6656; returns the number of partial outputs
 // (slices, ys floats apart), which the consumer adds in order
@@ -265,22 +268,30 @@ extern "C" int gn_gemv4(NW W, XF4 x, int T, float *y, int64_t ldy, int64_t ys, c
     if (T < 1 || T > MAXT || W.cols % 6656 || W.perm) { fprintf(stderr, "gn_gemv4: K %d, T %d, perm %d\n", W.cols, T, W.perm); exit(1); }
     const XH none = {NULL, NULL};
     const int n = W.cols / 6656;
-    if (T > 8) gv_launch<13, 8, true, 2, true>(W, x, none, T, y, ldy, ys, n, st);
-    else gv_launch<13, 8, false, 2, true>(W, x, none, T, y, ldy, ys, n, st);
+    if (T > 8) gv_launch<13, 8, true, 2, true>(W, x, none, NULL, 0, T, y, ldy, ys, n, st);
+    else gv_launch<13, 8, false, 2, true>(W, x, none, NULL, 0, T, y, ldy, ys, n, st);
     return n;
 }
-// W4A16: K = 6656 (2 slices of 3328) or 4096 (2 of 2048); returns 2
-extern "C" int gn_gemvh(NW W, XH x, int T, float *y, int64_t ldy, int64_t ys, cudaStream_t st) {
+// W4A16: K = 6656 (2 slices of 3328) or 4096 (2 of 2048); returns 2. xf: unscaled fp16 rows (ldx apart) instead of x
+template <bool FIN>
+static int gemvh(const NW &W, XH x, const uint16_t *xf, int64_t ldx, int T, float *y, int64_t ldy, int64_t ys, cudaStream_t st) {
     if (T < 1 || T > MAXT || !W.perm) { fprintf(stderr, "gn_gemvh: T %d, perm %d\n", T, W.perm); exit(1); }
     const XF4 none = {NULL, NULL, NULL};
     if (W.cols == 6656) {
-        if (T > 8) gv_launch<13, 4, true, 3, false>(W, none, x, T, y, ldy, ys, 2, st);
-        else gv_launch<13, 4, false, 3, false>(W, none, x, T, y, ldy, ys, 2, st);
+        if (T > 8) gv_launch<13, 4, true, 3, false, FIN>(W, none, x, xf, ldx, T, y, ldy, ys, 2, st);
+        else gv_launch<13, 4, false, 3, false, FIN>(W, none, x, xf, ldx, T, y, ldy, ys, 2, st);
     } else if (W.cols == 4096) {
-        if (T > 8) gv_launch<8, 4, true, 3, false>(W, none, x, T, y, ldy, ys, 2, st);
-        else gv_launch<8, 4, false, 3, false>(W, none, x, T, y, ldy, ys, 2, st);
+        if (T > 8) gv_launch<8, 4, true, 3, false, FIN>(W, none, x, xf, ldx, T, y, ldy, ys, 2, st);
+        else gv_launch<8, 4, false, 3, false, FIN>(W, none, x, xf, ldx, T, y, ldy, ys, 2, st);
     } else { fprintf(stderr, "gn_gemvh: K = %d\n", W.cols); exit(1); }
     return 2;
+}
+extern "C" int gn_gemvh(NW W, XH x, int T, float *y, int64_t ldy, int64_t ys, cudaStream_t st) {
+    return gemvh<false>(W, x, NULL, 0, T, y, ldy, ys, st);
+}
+extern "C" int gn_gemvf(NW W, const uint16_t *x, int64_t ldx, int T, float *y, int64_t ldy, int64_t ys, cudaStream_t st) {
+    const XH none = {NULL, NULL};
+    return gemvh<true>(W, none, x, ldx, T, y, ldy, ys, st);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -710,6 +721,16 @@ __global__ void gn_add_parts_k(float *y, int64_t n, const float *p2) {
     asm volatile("griddepcontrol.wait;" ::: "memory");
     const int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
     if (i < n) y[i] += p2[i];
+}
+__global__ void gl_rows_f16_k(const float *x, int64_t n, uint16_t *o) {
+    asm volatile("griddepcontrol.launch_dependents;");
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    const int64_t i = blockIdx.x * (int64_t)blockDim.x + threadIdx.x;
+    if (i < n) o[i] = __half_as_ushort(__float2half_rn(x[i]));
+}
+// n fp32 values to fp16
+extern "C" void gl_rows_f16(const float *x, int64_t n, uint16_t *out, cudaStream_t st) {
+    launch_smem(gl_rows_f16_k, dim3((unsigned)((n + 255) / 256)), dim3(256), 0, st, x, n, out);
 }
 // y[i] += p2[i]: a two-slice GEMV's second partial into its first
 extern "C" void gn_add_parts(float *y, int64_t n, const float *p2, cudaStream_t st) {

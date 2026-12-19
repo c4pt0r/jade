@@ -181,6 +181,14 @@ __device__ __forceinline__ void row_out(const float4 *x, const int *c, const GlO
         for (int i = 0; i < NV; i++) quant4(x[i], o.q, t, cols, c[i]);
         return;
     }
+    if (o.kind == GO_F16) {
+#pragma unroll
+        for (int i = 0; i < NV; i++) {
+            const __half2 lo = __floats2half2_rn(x[i].x, x[i].y), hi = __floats2half2_rn(x[i].z, x[i].w);
+            *(uint2 *)(o.x + t * cols + c[i]) = make_uint2(*(const uint32_t *)&lo, *(const uint32_t *)&hi);
+        }
+        return;
+    }
     float m = 0.f;
 #pragma unroll
     for (int i = 0; i < NV; i++) m = fmaxf(m, fmaxf(fmaxf(fabsf(x[i].x), fabsf(x[i].y)), fmaxf(fabsf(x[i].z), fabsf(x[i].w))));
@@ -541,10 +549,12 @@ __global__ void __launch_bounds__(256) gl_attn_k(const __half *q, const __half *
 }
 // combine the splits of (row t, head h), times sigmoid(gate), quantized for o_proj (and in fp32 to out if set). The
 // splits' maxima and sums are loaded for all splits at once (unrolled), then their outputs: two round trips.
-__global__ void __launch_bounds__(128) gl_merge_k(const float *part, int NS, int T, const float *qkvg, QX xq, float *out) {
+__global__ void __launch_bounds__(128) gl_merge_k(const float *part, int NS, int T, const float *qkvg, int64_t gys, QX xq, float *out,
+                                                 __half *oh) {
     PDL_ENTRY();
     const int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
-    const float gate = qkvg[(int64_t)t * GL_QKVG + GL_GOFF + h * GL_HD + d];
+    float gate = qkvg[(int64_t)t * GL_QKVG + GL_GOFF + h * GL_HD + d];
+    if (gys) gate += qkvg[gys + (int64_t)t * GL_QKVG + GL_GOFF + h * GL_HD + d];
     const float *pt = part + ((int64_t)t * GL_NH + h) * (GL_HD + 2);
     const int64_t ss = (int64_t)T * GL_NH * (GL_HD + 2);   // split stride
     float M = -INFINITY;
@@ -566,6 +576,7 @@ __global__ void __launch_bounds__(128) gl_merge_k(const float *part, int NS, int
     }
     const float v = num / den / (1.f + __expf(-gate));
     if (out) out[(int64_t)t * GL_QD + h * GL_HD + d] = v;
+    if (oh) oh[(int64_t)t * GL_QD + h * GL_HD + d] = __float2half_rn(v);
     quant32(v, xq, t, GL_QD, h * GL_HD + d);
 }
 // tps: 32-key tiles per split (a split group's size; nsplit groups from the block's first one must cover its keys)
@@ -575,7 +586,7 @@ extern "C" void gl_attention(const void *qh, const void *Kc, const void *Vc, int
     const int nw = 8;
     launch(gl_attn_k, dim3(nsplit, GL_NKV, (T + nw - 1) / nw), dim3(nw * WARP), st, (const __half *)qh, (const __half *)Kc,
            (const __half *)Vc, ring, pos, local, tps, part, T, pf);
-    launch(gl_merge_k, dim3(T, GL_NH), dim3(GL_HD), st, (const float *)part, nsplit, T, qkvg, xq, out);
+    launch(gl_merge_k, dim3(T, GL_NH), dim3(GL_HD), st, (const float *)part, nsplit, T, qkvg, (int64_t)0, xq, out, (__half *)NULL);
 }
 extern "C" void gl_attn_splits(const void *qh, const void *Kc, const void *Vc, int ring, const int *pos, int local, int nsplit, int tps,
                                float *part, int T, GlPf pf, cudaStream_t st) {
@@ -617,6 +628,11 @@ __global__ void __launch_bounds__(1024) gl_merge_h_k(const float *part, int NS, 
     go.h = o;
     row_out<32, 1>(&v, &c, go, t, GL_QD);
 }
+// the merge into unscaled fp16 rows (decode windows of the NVFP4 path); gys: the gate's second partial (0: none)
+extern "C" void gl_merge_f(const float *part, int nsplit, const float *qkvg, int64_t gys, uint16_t *out, int T, cudaStream_t st) {
+    const QX none = {NULL, NULL, NULL};
+    launch(gl_merge_k, dim3(T, GL_NH), dim3(GL_HD), st, part, nsplit, T, qkvg, gys, none, (float *)NULL, (__half *)out);
+}
 extern "C" void gl_merge_h(const float *part, int nsplit, const float *qkvg, int64_t gys, XH o, int T, cudaStream_t st) {
     launch(gl_merge_h_k, dim3(T), dim3(1024), st, part, nsplit, T, qkvg, gys, o);
 }
@@ -645,7 +661,7 @@ __global__ void gl_attn_ref_k(const __half *q, const __half *Kc, const __half *V
 extern "C" void gl_attention_ref(const void *qh, const void *Kc, const void *Vc, int ring, const int *pos, int local, float *part,
                                  const float *qkvg, QX xq, float *out, int T, cudaStream_t st) {
     launch(gl_attn_ref_k, dim3(T, GL_NH), dim3(32), st, (const __half *)qh, (const __half *)Kc, (const __half *)Vc, ring, pos, local, part, T);
-    launch(gl_merge_k, dim3(T, GL_NH), dim3(GL_HD), st, (const float *)part, 1, T, qkvg, xq, out);
+    launch(gl_merge_k, dim3(T, GL_NH), dim3(GL_HD), st, (const float *)part, 1, T, qkvg, (int64_t)0, xq, out, (__half *)NULL);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

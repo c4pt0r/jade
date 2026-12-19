@@ -47,7 +47,7 @@
 // (measured, T = 1 / 8 / 16 ms: local 4 tiles a split 10.42 / 11.52 / 12.95, 2: 10.21 / 11.32 / 12.91, 1: 10.27 / 11.57 /
 // 13.25 at 363 tokens; global 4 tiles is 0.15 ms faster there but 0.2 - 0.35 ms slower at 16K)
 #define GL_CTX_BUCKET 4096    // window graphs are captured per (width, context rounded up to this)
-#define GL_PF_CHUNK 4096  // default prefill chunk (GLIMMER_PF_CHUNK)
+#define GL_PF_CHUNK 8192  // default prefill chunk (GLIMMER_PF_CHUNK)
 
 // DFlash-2 drafter (Muse-Glimmer-1.5-30B-assistant, the dflash GGUF): 5 layers of the target's width, a block of 16
 // rows (the pending token and 15 mask tokens), non-causal attention over the block and a 2048-key sliding window of
@@ -93,12 +93,13 @@ typedef struct {
 #define GN_HMAX 0.25f
 // what a row kernel writes for the next matmul: int8 (the Q4_K path), fp16 rows or NVFP4 rows (a dynamic per-row global
 // scale 2688 / amax, the checkpoint's recipe)
-enum { GO_QX, GO_XH, GO_XF4 };
+enum { GO_QX, GO_XH, GO_XF4, GO_F16 };
 typedef struct {
     int kind;
     QX q;
     XH h;
     XF4 f;
+    uint16_t *x;                 // GO_F16: unscaled fp16 rows (the decode windows' W4A16 inputs)
 } GlOut;
 
 // a byte range for the small kernels between two GEMVs to prefetch into L2 (gl_prefetch, glimmer_kernels.cu)
@@ -122,11 +123,13 @@ void gl_add_norm_out(float *h, const float *y, int ny, int64_t ys, const float *
                      cudaStream_t st);
 void gl_swiglu_f4(const float *gu, int T, float gs, XF4 o, GlPf pf, cudaStream_t st);   // gs <= 0: dynamic per row
 void gl_merge_h(const float *part, int nsplit, const float *qkvg, int64_t gys, XH o, int T, cudaStream_t st);
+void gl_merge_f(const float *part, int nsplit, const float *qkvg, int64_t gys, uint16_t *out, int T, cudaStream_t st);
 // glimmer_gemv.cu
 int gl_gemv(QW W, QX xq, int T, float *y, int64_t ldy, int64_t ys, cudaStream_t st);
 // glimmer_nv4.cu: the NVFP4 matmuls
 int gn_gemv4(NW W, XF4 x, int T, float *y, int64_t ldy, int64_t ys, cudaStream_t st);   // decode, W4A4 (FFN)
 int gn_gemvh(NW W, XH x, int T, float *y, int64_t ldy, int64_t ys, cudaStream_t st);    // decode, W4A16
+int gn_gemvf(NW W, const uint16_t *x, int64_t ldx, int T, float *y, int64_t ldy, int64_t ys, cudaStream_t st);   // ... unscaled fp16 rows
 void gn_gemm4(NW W, XF4 x, int T, float *y, int64_t ldy, cudaStream_t st);              // prefill, W4A4 -> fp32
 void gn_gemm4_swiglu(NW W, XF4 x, int T, float gs, XF4 out, cudaStream_t st);           // prefill gate/up -> NVFP4
 void gn_gemmh(NW W, XH x, int T, float *y, int64_t ldy, cudaStream_t st);               // prefill, W4A16 -> fp32
@@ -134,6 +137,7 @@ void gn_perm(uint8_t *w, int64_t rows, int cols, cudaStream_t st);
 void gn_embed(NW E, const int *tokens, const int *pos, float *h, int T, int norm, cudaStream_t st);
 void gn_rows_h(const float *x, int64_t ldx, int cols, XH out, int T, cudaStream_t st);
 void gn_add_parts(float *y, int64_t n, const float *p2, cudaStream_t st);
+void gl_rows_f16(const float *x, int64_t n, uint16_t *out, cudaStream_t st);
 void gl_qk_prep(const float *qkvg, int64_t ys, const float *q_norm, const float *k_norm, const int *pos, int rope, void *Kc, void *Vc,
                 int ring, void *qh, int T, GlPf pf, cudaStream_t st);
 void gl_attention(const void *qh, const void *Kc, const void *Vc, int ring, const int *pos, int local, int nsplit, int tps, float *part,
@@ -188,7 +192,7 @@ typedef struct {
     QX xq, cq;                   // the draft block's int8 activations; the context rows' (c)
     float *craw, *kvb, *x0, *res, *h, *t1, *t2, *d, *qkvb, *att, *gub, *out, *logits, *cv, *unary, *hid, *conf, *part;
     void *qh;
-    XH xh;                       // NVFP4 target: the 15 candidate rows for its lm_head
+    uint16_t *xf;                // NVFP4 target: the 15 candidate rows as fp16 for its lm_head
     int *ci, *cand, *ids, *dpos, *path;
     cudaGraphExec_t graph;
     double ms;                   // measured cost of one draft (the window policy adds it to every window)
@@ -202,7 +206,9 @@ typedef struct {
     int nv;                      // the weights come from the NVFP4 checkpoint (nqkvg .., nembed, nlm_head)
     NW nembed, nlm_head;
     XF4 x4, h4;                  // NVFP4: the FFN input rows; the down projection's input rows
-    XH xh;                       // NVFP4: the attention projections' / lm_head's input rows
+    XH xh;                       // NVFP4: the attention projections' / lm_head's input rows (prefill)
+    uint16_t *xf;                // NVFP4: the same for decode windows, unscaled fp16 [MAXT][GL_HID]
+    int last_pf;                 // the last forward was a prefill chunk (its final-norm rows are in xh, else in xf)
     float *out_norm;
     int max_ctx, chunk;
     // decode window buffers (T <= MAXT) and prefill chunk buffers share these, sized for max(chunk, MAXT) rows

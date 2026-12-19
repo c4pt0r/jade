@@ -149,6 +149,7 @@ static void gl_buffers(GModel *m) {
         m->x4.q = dalloc((size_t)R * GL_HID / 2); m->x4.s = dalloc((size_t)R * GL_HID / 16); m->x4.r = dalloc((size_t)R * 4);
         m->h4.q = dalloc((size_t)R * GL_FF / 2); m->h4.s = dalloc((size_t)R * GL_FF / 16); m->h4.r = dalloc((size_t)R * 4);
         m->xh.h = dalloc((size_t)R * GL_HID * 2); m->xh.r = dalloc((size_t)R * 4);
+        m->xf = dalloc((size_t)MAXT * GL_HID * 2);
     }
     m->tokens = dalloc((size_t)m->max_ctx * 4);
     m->pos = dalloc(4);
@@ -181,6 +182,7 @@ static void gl_buffers(GModel *m) {
 // the fp16 fragment order on the device (gn_perm).
 // ---------------------------------------------------------------------------------------------------------------
 #define NV_SHARDS 16
+static int gl_pol_nv;   // the loaded weights are NVFP4 (the window policy's cost table)
 static SafeT nv_sh[NV_SHARDS];
 static int nv_nsh;
 static const void *nv_get(const char *name, const char *dt, int64_t *shape, int *nd) {
@@ -331,6 +333,7 @@ static void gl_load_nv(GModel *m, const char *dir) {
     }
     if (!nv_nsh) { fprintf(stderr, "%s: no model-*.safetensors\n", dir); exit(1); }
     m->nv = 1;
+    gl_pol_nv = 1;
     gl_set_rope(500000.0, m->max_ctx + 2 * MAXT);
     const char *P = "model.language_model.";
     char nm[8][160];
@@ -504,28 +507,32 @@ static void gl_forward(GModel *m, int T, int pf) {
 static int down_dyn = -1;   // GLIMMER_DOWN_DYN=1: decode windows quantize the down input with its dynamic row scale (A/B)
 static void gl_forward_nv(GModel *m, int T, int pf) {
     cudaStream_t st = m->st;
+    m->last_pf = pf;
     if (att_ref < 0) att_ref = env_int("GLIMMER_ATT_REF", 0);
     if (down_dyn < 0) down_dyn = env_int("GLIMMER_DOWN_DYN", 0);
     const GlPf none = {NULL, 0};
-    GlOut oh = {GO_XH}, o4 = {GO_XF4};
+    GlOut oh = {GO_XH}, o4 = {GO_XF4}, of = {GO_F16};
     oh.h = m->xh;
     o4.f = m->x4;
+    of.x = m->xf;
+    const GlOut oa = pf ? oh : of;   // the attention projections' input: scaled fp16 rows (prefill GEMM) or unscaled (decode GEMV)
     const int64_t qys = pf ? 0 : (int64_t)MAXT * GL_QKVG, yys = (int64_t)MAXT * GL_HID;
     GP("embed+norm", gn_embed(m->nembed, m->tokens, m->pos, m->h, T, 1, st));
     after_layer(m, 0, T);
-    GP("embed+norm", gl_norm_out(m->h, m->L[0].attn_norm, GL_EPS, oh, T, st));
+    GP("embed+norm", gl_norm_out(m->h, m->L[0].attn_norm, GL_EPS, oa, T, st));
     for (int l = 0; l < GL_NL; l++) {
         GLayer *L = &m->L[l];
         int ny = 1;
         if (pf) GP("qkvg", gn_gemmh(L->nqkvg, m->xh, T, m->qkvg, GL_QKVG, st));
-        else GP("qkvg", gn_gemvh(L->nqkvg, m->xh, T, m->qkvg, GL_QKVG, qys, st));
+        else GP("qkvg", gn_gemvf(L->nqkvg, m->xf, GL_HID, T, m->qkvg, GL_QKVG, qys, st));
         GP("qk_prep", gl_qk_prep(m->qkvg, qys, L->q_norm, L->k_norm, m->pos, L->local, L->K, L->V, L->ring, m->qh, T, none, st));
         const int ns = pf ? 1 : L->local ? GL_ATT_SPLIT_LOCAL : m->att_ns, tps = pf ? 1 << 24 : L->local ? GL_ATT_TPS_LOCAL : GL_ATT_TPS_GLOBAL;
         if (pf && !att_ref) GP(L->local ? "attn_local" : "attn_global", gl_pf_attention(m->qh, L->K, L->V, L->ring, m->pos, L->local, m->part, T, m->pa_cnt, st));
         else GP(L->local ? "attn_local" : "attn_global", gl_attn_splits(m->qh, L->K, L->V, L->ring, m->pos, L->local, ns, tps, m->part, T, none, st));
-        GP("merge", gl_merge_h(m->part, ns, m->qkvg, qys, m->xh, T, st));
+        if (pf) GP("merge", gl_merge_h(m->part, ns, m->qkvg, qys, m->xh, T, st));
+        else GP("merge", gl_merge_f(m->part, ns, m->qkvg, qys, m->xf, T, st));
         if (pf) GP("o_proj", gn_gemmh(L->no, m->xh, T, m->y, GL_HID, st));
-        else GP("o_proj", ny = gn_gemvh(L->no, m->xh, T, m->y, GL_HID, yys, st));
+        else GP("o_proj", ny = gn_gemvf(L->no, m->xf, GL_QD, T, m->y, GL_HID, yys, st));
         GP("norms", gl_add_norm_out(m->h, m->y, ny, yys, L->post_attn_norm, L->ffn_norm, o4, T, none, st));
         if (pf) {
             GP("gate_up", gn_gemm4_swiglu(L->ngu, m->x4, T, L->gs_down, m->h4, st));
@@ -536,23 +543,25 @@ static void gl_forward_nv(GModel *m, int T, int pf) {
             GP("swiglu_q", gl_swiglu_f4(m->gu, T, down_dyn ? 0.f : L->gs_down, m->h4, none, st));
             GP("down", ny = gn_gemv4(L->ndown, m->h4, T, m->y, GL_HID, yys, st));
         }
-        GP("norms", gl_add_norm_out(m->h, m->y, ny, yys, L->post_ffn_norm, l + 1 < GL_NL ? m->L[l + 1].attn_norm : m->out_norm, oh, T,
+        GP("norms", gl_add_norm_out(m->h, m->y, ny, yys, L->post_ffn_norm, l + 1 < GL_NL ? m->L[l + 1].attn_norm : m->out_norm, oa, T,
                                     none, st));
         after_layer(m, l + 1, T);
         if (m->gd && l % 12 == 1 && m->tap_r0 < T)
             GP("taps", gd_tap(m->h + (size_t)m->tap_r0 * GL_HID, T - m->tap_r0, m->gd->taps, l / 12, st));
     }
 }
-// NVFP4: lm_head of rows r0 .. r0 + n - 1 of the final-norm rows (XH) into m->logits (raw; two K slices added)
-static void gl_lm_nv(GModel *m, int r0, int n) {
+// NVFP4: lm_head of rows r0 .. r0 + n - 1 of the final-norm rows into m->logits (raw; two K slices added): scaled
+// fp16 rows after a prefill chunk (pf), unscaled after a decode window
+static void gl_lm_nv(GModel *m, int r0, int n, int pf) {
     XH x = {m->xh.h + (size_t)r0 * GL_HID, m->xh.r + r0};
-    gn_gemvh(m->nlm_head, x, n, m->logits, GL_VOCAB, (int64_t)MAXT * GL_VOCAB, m->st);
+    if (pf) gn_gemvh(m->nlm_head, x, n, m->logits, GL_VOCAB, (int64_t)MAXT * GL_VOCAB, m->st);
+    else gn_gemvf(m->nlm_head, m->xf + (size_t)r0 * GL_HID, GL_HID, n, m->logits, GL_VOCAB, (int64_t)MAXT * GL_VOCAB, m->st);
     gn_add_parts(m->logits, (int64_t)n * GL_VOCAB, m->logits + (size_t)MAXT * GL_VOCAB, m->st);
 }
 // logits (softcapped) of rows r0 .. r0 + n - 1 of the final-norm rows in xq into m->logits rows 0.., greedy ids into out_tok
 static void gl_head(GModel *m, int r0, int n) {
     QX x = qx_rows(m->xq, r0, GL_HID);
-    if (m->nv) GP("lm_head", gl_lm_nv(m, r0, n));
+    if (m->nv) GP("lm_head", gl_lm_nv(m, r0, n, m->last_pf));
     else GP("lm_head", gl_mm(m, m->lm_head, n, x, m->logits, GL_VOCAB, 0));
     GP("softcap+argmax", gl_softcap(m->logits, (int64_t)n * GL_VOCAB, m->st); k_argmax(m->logits, GL_VOCAB, m->out_tok, n, m->st));
 }
@@ -561,7 +570,7 @@ static void gl_head(GModel *m, int r0, int n) {
 // out_tok; row r draws with the uniform of position *pos + r (the position it is computed at, as every window does)
 static void gl_head_sample(GModel *m, int r0, int n, const int *pos) {
     QX x = qx_rows(m->xq, r0, GL_HID);
-    if (m->nv) GP("lm_head", gl_lm_nv(m, r0, n));
+    if (m->nv) GP("lm_head", gl_lm_nv(m, r0, n, m->last_pf));
     else GP("lm_head", gl_mm(m, m->lm_head, n, x, m->logits, GL_VOCAB, 0));
     GP("softcap+sample", gl_softcap(m->logits, (int64_t)n * GL_VOCAB, m->st); k_sample(m->logits, GL_VOCAB, m->out_tok, n, m->samp, pos, m->st));
 }
@@ -754,10 +763,13 @@ static int gl_tbench(GModel *m, int iters) {
 // docs/DEVELOPMENT.md)
 static const double gl_cost[MAXT + 1] = {0, 10.07, 10.08, 10.21, 10.38, 10.56, 10.71, 10.93, 11.18, 11.69, 11.83, 11.89, 12.10, 12.32,
                                          12.46, 12.59, 12.75};
+// the same on the NVFP4 weights (flatter: the W4A4 GEMV's cost hardly grows with the width)
+static const double gl_cost_nv[MAXT + 1] = {0, 10.10, 10.17, 10.33, 10.44, 10.66, 10.83, 10.94, 11.08, 11.14, 11.20, 11.29, 11.35, 11.42,
+                                            11.48, 11.59, 11.71};
 #define GL_DRAFT_MS 1.85
 void gl_pol_init(Policy *p) {
     pol_init(p);
-    for (int t = 1; t <= MAXT; t++) p->base[t] = gl_cost[t] + GL_DRAFT_MS;
+    for (int t = 1; t <= MAXT; t++) p->base[t] = (gl_pol_nv ? gl_cost_nv : gl_cost)[t] + GL_DRAFT_MS;
 }
 static cudaGraphExec_t gl_wgraph(GModel *m, int T) {
     const int b = gl_bucket(m->host_pos);

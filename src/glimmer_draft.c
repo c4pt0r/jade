@@ -172,7 +172,7 @@ GDrafter *gd_load(GModel *m, const char *path) {
     d->qh = dalloc(B * GD_NQ * GL_HD * 2);
     d->part = dalloc((size_t)GD_NS * B * GD_NQ * (GL_HD + 2) * 4);
     d->logits = dalloc((size_t)(B - 1) * GL_VOCAB * 4 * (m->nv ? 2 : 1));   // NVFP4: lm_head's two K slices
-    if (m->nv) { d->xh.h = dalloc(B * GL_HID * 2); d->xh.r = dalloc(B * 4); }
+    if (m->nv) d->xf = dalloc(B * GL_HID * 2);
     const int nch = (GL_VOCAB + 2047) / 2048;   // k_df_topk's stage-1 chunks
     d->cv = dalloc((B - 1) * nch * GD_TOPK * 4); d->ci = dalloc((B - 1) * nch * GD_TOPK * 4);
     d->unary = dalloc((B - 1) * GD_TOPK * 4); d->cand = dalloc((B - 1) * GD_TOPK * 4); d->hid = dalloc((B - 1) * GD_RANK * 4);
@@ -250,9 +250,9 @@ static void gd_block(GModel *m) {
     // candidates: the target head on the 15 mask rows (int8 rows 1 .. 15 of xq), top 16 each; then the selector
     QX x15 = qx_off(d->xq, 1, GL_HID);
     DP("hproj", k_gemv(d->hproj, m->plan[B - 1], 1, B - 1, XM_NONE, NULL, 0, x15, d->hid, GD_RANK, 0, ep, st));
-    if (m->nv) {   // the NVFP4 target's lm_head (W4A16): the 15 final-norm rows as fp16, two K slices added
-        DP("lm_head", gn_rows_h(d->out + GL_HID, GL_HID, GL_HID, d->xh, B - 1, st);
-           gn_gemvh(m->nlm_head, d->xh, B - 1, d->logits, GL_VOCAB, (int64_t)(B - 1) * GL_VOCAB, st);
+    if (m->nv) {   // the NVFP4 target's lm_head (W4A16) on the 15 final-norm rows as fp16, two K slices added
+        DP("lm_head", gl_rows_f16(d->out + GL_HID, (int64_t)(B - 1) * GL_HID, d->xf, st);
+           gn_gemvf(m->nlm_head, d->xf, GL_HID, B - 1, d->logits, GL_VOCAB, (int64_t)(B - 1) * GL_VOCAB, st);
            gn_add_parts(d->logits, (int64_t)(B - 1) * GL_VOCAB, d->logits + (size_t)(B - 1) * GL_VOCAB, st));
     } else DP("lm_head", gl_gemv(m->lm_head, x15, B - 1, d->logits, GL_VOCAB, 0, st));
     DP("topk", k_df_topk(d->logits, GL_VOCAB, NULL, d->cv, d->ci, d->unary, d->cand, B - 1, st));
