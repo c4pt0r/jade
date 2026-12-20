@@ -235,6 +235,19 @@ cudaGraphExec_t pass_graph(Model *m, int T, int indexed) {
     if (m->df) df_ctx(m, T);
     CK(cudaStreamEndCapture(m->st, &g));
     carve_begin(0);
+    // a new indexer grid (the context grew by 1024 tokens) changes only launch dimensions: update an instantiated graph
+    // of the same width in place, a fraction of an instantiate's cost for every width at every step of the grid
+    for (int i = 0; i < ngcache; i++)
+        if (gcache[i].key / 1000000 == T && (gcache[i].key % 1000000 != 0) == (indexed != 0)) {
+            cudaGraphExecUpdateResultInfo info;
+            if (cudaGraphExecUpdate(gcache[i].g, g, &info) == cudaSuccess) {
+                cudaGraphDestroy(g);
+                gcache[i].key = key;
+                return gcache[i].g;
+            }
+            (void)cudaGetLastError();
+            break;
+        }
     CK(cudaGraphInstantiate(&ge, g, 0));
     cudaGraphDestroy(g);
     int slot;
