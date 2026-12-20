@@ -106,6 +106,7 @@ typedef struct {
 #ifdef __cplusplus
 extern "C" {
 #endif
+void k_set_carve(int v);   // -2: back to QWEN4_CARVE
 void k_repack_q8_0(const uint8_t *src, int8_t *qs, void *d, int64_t nblocks, cudaStream_t st);
 void k_repack_q6_k(const uint8_t *src, uint8_t *ql, uint8_t *qh, int8_t *sc, void *d, int64_t nblocks, cudaStream_t st);
 void k_gemv(QW W, const Plan *plan, int ngroups, int np, int mode, const float *x, int64_t ldx, QX xq, float *y, int64_t ldy, int acc,

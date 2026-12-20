@@ -203,6 +203,21 @@ void step(Model *m, const int *toks, int T) {
 // and the loop samples exactly from the target); the first mismatch is replaced by the model's token, so a pass always
 // yields at least one token. Graphs are cached per (T, indexer grid).
 // ---------------------------------------------------------------------------------------------------------------
+// L1 / shared memory split of a captured decode graph, by its width: narrow windows (T <= 8: their GEMVs and MoE
+// kernels read weights straight from global memory and gain from a larger L1) ask for a small shared-memory carveout;
+// wider windows (T > 8) keep the driver's choice (a uniform small carveout slows their shared-memory kernels).
+// The plain decode loop (main.c) keeps the driver's split. QWEN4_CARVE (one value for every launch) turns this off;
+// QWEN4_CARVE_T=Tmax,lo,hi sets it (-1: the driver's choice). The carveout changes no result, only speed.
+void carve_begin(int T) {
+    static int ct = -2, clo = 10, chi = -1;
+    if (ct == -2) {
+        const char *e = getenv("QWEN4_CARVE_T");
+        ct = 8;
+        if (getenv("QWEN4_CARVE") || (e && sscanf(e, "%d,%d,%d", &ct, &clo, &chi) != 3)) ct = -1;
+    }
+    if (ct >= 0) k_set_carve(T == 0 ? -2 : T <= ct ? clo : chi);
+}
+
 #define NGRAPH 64
 static struct { int key; cudaGraphExec_t g; } gcache[NGRAPH];
 static int ngcache, gnext;
@@ -212,11 +227,13 @@ cudaGraphExec_t pass_graph(Model *m, int T, int indexed) {
         if (gcache[i].key == key) return gcache[i].g;
     cudaGraph_t g;
     cudaGraphExec_t ge;
+    carve_begin(T);
     CK(cudaStreamBeginCapture(m->st, cudaStreamCaptureModeThreadLocal));
     commit(m, 0);
     forward(m, T, 0, indexed);
     if (m->df) df_ctx(m, T);
     CK(cudaStreamEndCapture(m->st, &g));
+    carve_begin(0);
     CK(cudaGraphInstantiate(&ge, g, 0));
     cudaGraphDestroy(g);
     int slot;

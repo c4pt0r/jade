@@ -195,6 +195,7 @@ void forward(Model *m, int T, int write_state, int indexed);
 void commit(Model *m, int write_state);
 void step(Model *m, const int *toks, int T);
 cudaGraphExec_t pass_graph(Model *m, int T, int indexed);
+void carve_begin(int T);   // carveout for the launches of a graph of width T captured next; 0: back to the default
 
 // ---------------------------------------------------------------------------------------------------------------
 // image.c

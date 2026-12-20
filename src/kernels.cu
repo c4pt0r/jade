@@ -15,7 +15,8 @@
 //   A PDL boundary inside a graph costs ~0.5 us, less than a grid-wide sync, so a megakernel would not pay. Exception:
 //   attn2_k is launched without PDL from T = 2 on (its big shared-memory blocks would sit on the SMs early and slow the
 //   kernels before it).
-// - One carveout for all. Every launch asks for the same L1 / shared-memory split, so no SM drains to switch it.
+// - One carveout per graph, chosen by the window's width (carve_begin, forward.c), so few SMs drain to switch it inside
+//   a graph. Exception: the dense tensor-core GEMV of narrow windows keeps the driver's split (gemv_mmp).
 // - TMA pipelines. The tensor-core GEMVs (gemv_mmp_k, moe_gu_mmp_k, moe_dn_mmp_k) are persistent: one warp issues
 //   cp.async.bulk copies of 8-row weight tiles into S shared-memory stages, completion is tracked by mbarriers, and the
 //   other warps run mma.sync on the stage that landed while the next S - 1 are in flight. The cost of a verify window
@@ -39,11 +40,14 @@
 // Programmatic dependent launch: let the next kernel in the stream launch now, then wait until the previous
 // kernel's results are visible. Every kernel starts with this; every launch sets the PDL attribute.
 #define PDL_ENTRY() do { asm volatile("griddepcontrol.launch_dependents;"); asm volatile("griddepcontrol.wait;" ::: "memory"); } while (0)
+static int carve_over = -2;   // set while a verify window's graph is captured (k_set_carve)
 static int carveout() {   // QWEN4_CARVE: percent of the unified L1 for shared memory (-1: the driver's choice)
     static int v = -2;
+    if (carve_over != -2) return carve_over;
     if (v == -2) v = getenv("QWEN4_CARVE") ? atoi(getenv("QWEN4_CARVE")) : -1;   // (100 measured slower)
     return v;
 }
+extern "C" void k_set_carve(int v) { carve_over = v; }
 template <typename... KA, typename... A>
 static void launch(void (*k)(KA...), dim3 g, dim3 b, cudaStream_t st, A... a) {
     cudaLaunchConfig_t cfg = {};
@@ -1616,7 +1620,13 @@ static void gemv_mmp(const QW &W, const Plan *plan, QX xq, float *y, int64_t ldy
     // Each tile's rows are summed by one block in the same order either way, so the output does not change.
     int ntiles = (W.rows + 7) / 8, per = (ntiles + grid - 1) / grid;
     int nb = np <= 3 ? (ntiles < grid ? ntiles : grid) : (ntiles + per - 1) / per;
+    // inside a narrow window's graph (small carveout, carve_begin) this kernel keeps the driver's split: the grid
+    // assumes `occ` resident blocks a SM, which a 10% carveout does not hold (RTX 5090, plain decode 395 -> 385
+    // tok/s with it; serve think / chat / edit +0.2 / 0 / +0.3% without it)
+    const int save = carve_over;
+    if (!WIDE && carve_over >= 0) carve_over = -1;
     launch_smem(gemv_mmp_k<TYPE, NW, S, WIDE>, dim3(nb), dim3(NW * WARP), smem, st, W, plan, xq, y, ldy, acc, sp);
+    carve_over = save;
 }
 template <int TYPE, bool WIDE>
 static void gemv_mmp_w(const QW &W, const Plan *plan, QX xq, float *y, int64_t ldy, int acc, GemvOpt ep, cudaStream_t st, int np) {
