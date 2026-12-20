@@ -819,7 +819,22 @@ static cudaGraphExec_t gl_wgraph(GModel *m, int T) {
         gl_head_sample(m, 0, T, m->pos);
         if (m->gd) gd_ctx(m, T, 0, m->pos);
         CK(cudaStreamEndCapture(m->st, &g));
-        CK(cudaGraphInstantiate(ge, g, 0));
+        // a new context bucket changes only launch dimensions and arguments: update the nearest bucket's graph of the same
+        // width in place and move it here (RTX 5090: ~0.1 ms instead of a 0.5-1 ms instantiate per width)
+        cudaGraphExec_t *src = NULL;
+        const int nb = m->max_ctx / GL_CTX_BUCKET + 2;
+        for (int d = 1; d < nb && !src; d++) {
+            if (b - d >= 0 && m->wgraph[(size_t)(b - d) * (MAXT + 1) + T]) src = &m->wgraph[(size_t)(b - d) * (MAXT + 1) + T];
+            else if (b + d < nb && m->wgraph[(size_t)(b + d) * (MAXT + 1) + T]) src = &m->wgraph[(size_t)(b + d) * (MAXT + 1) + T];
+        }
+        cudaGraphExecUpdateResultInfo info;
+        if (src && cudaGraphExecUpdate(*src, g, &info) == cudaSuccess) {
+            *ge = *src;
+            *src = NULL;
+        } else {
+            (void)cudaGetLastError();
+            CK(cudaGraphInstantiate(ge, g, 0));
+        }
         cudaGraphDestroy(g);
         m->att_ns = gl_att_ns_max(m);
     }
