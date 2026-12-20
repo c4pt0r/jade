@@ -205,11 +205,12 @@ void step(Model *m, const int *toks, int T) {
 // ---------------------------------------------------------------------------------------------------------------
 // L1 / shared memory split of a captured decode graph, by its width: narrow windows (T <= 8: their GEMVs and MoE
 // kernels read weights straight from global memory and gain from a larger L1) ask for a small shared-memory carveout;
-// wider windows (T > 8) keep the driver's choice (a uniform small carveout slows their shared-memory kernels).
+// wider windows (T > 8: the shared-memory MoE kernels, attention of 9-16 rows) run best at 25% (RTX 5090, edit
+// decoding: 25% +0.7% over the driver's choice; 50, 75, 100 and 10 for all no better than the driver).
 // The plain decode loop (main.c) keeps the driver's split. QWEN4_CARVE (one value for every launch) turns this off;
 // QWEN4_CARVE_T=Tmax,lo,hi sets it (-1: the driver's choice). The carveout changes no result, only speed.
 void carve_begin(int T) {
-    static int ct = -2, clo = 10, chi = -1;
+    static int ct = -2, clo = 10, chi = 25;
     if (ct == -2) {
         const char *e = getenv("QWEN4_CARVE_T");
         ct = 8;
