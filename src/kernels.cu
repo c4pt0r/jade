@@ -1115,6 +1115,26 @@ __global__ void __launch_bounds__(256) moe_dn_mmp_k(QW A, QW B, const Plan *plan
         }
     }
 }
+// a Q4_K super-block header (d, dmin, 12 scale bytes) in one 16-byte shared-memory load: d, dmin and sub-block j's
+// scale / min, the same values as h2f and scale_min_k4
+__device__ __forceinline__ void hdr_q4k(const uint8_t *h, int j, float &D, float &M, int &sc, int &m) {
+    const uint4 v = *(const uint4 *)h;
+    D = __half2float(__ushort_as_half((unsigned short)(v.x & 0xFFFF)));
+    M = __half2float(__ushort_as_half((unsigned short)(v.x >> 16)));
+    const int sh = 8 * (j & 3);
+    const uint32_t by = (v.y >> sh) & 0xFF, bz = (v.z >> sh) & 0xFF, bw = (v.w >> sh) & 0xFF;
+    if (j < 4) { sc = by & 63; m = bz & 63; }
+    else { sc = (bw & 0xF) | ((by >> 6) << 4); m = (bw >> 4) | ((bz >> 6) << 4); }
+}
+// the Q4_K / Q5_K term as nvcc compiles mma_body: acc + fma(dx, fma(d, c0, d * c1), -(mw * sx))
+__device__ __forceinline__ float mf4(float dx, float d, int c0, int c1, float mw, float sx, float acc) {
+    return __fadd_rn(acc, __fmaf_rn(dx, __fmaf_rn(d, (float)c0, __fmul_rn(d, (float)c1)), -__fmul_rn(mw, sx)));
+}
+// one chunk's term exactly as nvcc contracts mma_body's acc += dx * (d0 * c0 + d1 * c1) - mw * sx (d0 = d1 here):
+// fma(d, c0, d * c1), then fma(dx, inner, acc), then fma(-mw, sx, .); written out so that no other contraction is chosen
+__device__ __forceinline__ float mf(float dx, float d, int c0, int c1, float mw, float sx, float acc) {
+    return __fmaf_rn(-mw, sx, __fmaf_rn(dx, __fmaf_rn(d, (float)c0, __fmul_rn(d, (float)c1)), acc));
+}
 // MoE gate/up and down for windows of 9..16 rows on the tensor cores (before: the k_gemv2 tensor-core path, mma_body
 // NT = 2, which loads its fragments from global memory). Bit-identical to that path: per chunk of 32 two k16 steps and
 // mma_body's float formula, warp w taking chunks w, w + 8, .. in order, the 8 warps' sums added in warp order; so the
@@ -1213,10 +1233,10 @@ __global__ void __launch_bounds__(256) moe_gu_x16_k(QW A, QW B, const Plan *plan
                 mma16816(c1, a2[k], a3[k], bv.y);
                 const float d0 = h2f(st + 8 * MGU_RS8 + 2 * t * 144 + 2 * c), d1 = h2f(st + 8 * MGU_RS8 + (2 * t + 1) * 144 + 2 * c);
                 const float mA = 0.f, sx = 0.f;
-                acc[0] += da[k] * (d0 * c0[0] + d0 * c1[0]) - mA * sx;
-                acc[1] += da[k] * (d1 * c0[1] + d1 * c1[1]) - mA * sx;
-                acc[2] += db[k] * (d0 * c0[2] + d0 * c1[2]) - mA * sx;
-                acc[3] += db[k] * (d1 * c0[3] + d1 * c1[3]) - mA * sx;
+                acc[0] = mf(da[k], d0, c0[0], c1[0], mA, sx, acc[0]);
+                acc[1] = mf(da[k], d1, c0[1], c1[1], mA, sx, acc[1]);
+                acc[2] = mf(db[k], d0, c0[2], c1[2], mA, sx, acc[2]);
+                acc[3] = mf(db[k], d1, c0[3], c1[3], mA, sx, acc[3]);
             }
         } else {   // Q4_K: chunk w + 8k is sub-block w of super-block k
 #pragma unroll
@@ -1227,14 +1247,15 @@ __global__ void __launch_bounds__(256) moe_gu_x16_k(QW A, QW B, const Plan *plan
                 mma16816(c0, a0[k], a1[k], b0);
                 mma16816(c1, a2[k], a3[k], b1);
                 const uint8_t *h0 = st + 2 * t * MGU_RS4 + k * 144, *h1 = h0 + MGU_RS4;
+                float D0, M0, D1, M1;
                 int sc0, m0, sc1, m1;
-                scale_min_k4(w, h0 + 4, sc0, m0);
-                scale_min_k4(w, h1 + 4, sc1, m1);
-                const float d0 = h2f(h0) * sc0, mA0 = h2f(h0 + 2) * m0, d1 = h2f(h1) * sc1, mA1 = h2f(h1 + 2) * m1;
-                acc[0] += da[k] * (d0 * c0[0] + d0 * c1[0]) - mA0 * sa[k];
-                acc[1] += da[k] * (d1 * c0[1] + d1 * c1[1]) - mA1 * sa[k];
-                acc[2] += db[k] * (d0 * c0[2] + d0 * c1[2]) - mA0 * sb[k];
-                acc[3] += db[k] * (d1 * c0[3] + d1 * c1[3]) - mA1 * sb[k];
+                hdr_q4k(h0, w, D0, M0, sc0, m0);
+                hdr_q4k(h1, w, D1, M1, sc1, m1);
+                const float d0 = D0 * sc0, mA0 = M0 * m0, d1 = D1 * sc1, mA1 = M1 * m1;
+                acc[0] = mf4(da[k], d0, c0[0], c1[0], mA0, sa[k], acc[0]);
+                acc[1] = mf4(da[k], d1, c0[1], c1[1], mA1, sa[k], acc[1]);
+                acc[2] = mf4(db[k], d0, c0[2], c1[2], mA0, sb[k], acc[2]);
+                acc[3] = mf4(db[k], d1, c0[3], c1[3], mA1, sb[k], acc[3]);
             }
         }
         float (*rd)[16][8] = red[i & 1];
@@ -1262,8 +1283,7 @@ __global__ void __launch_bounds__(256) moe_gu_x16_k(QW A, QW B, const Plan *plan
 __global__ void __launch_bounds__(256) moe_dn_x16_k(QW A, QW B, const Plan *plan, QX xq, float *ye, float *sh, int T, int early) {
     extern __shared__ __align__(128) uint8_t sm[];
     unsigned long long *bar = (unsigned long long *)sm;
-    float (*red)[8][16][32] = (float (*)[8][16][32])(sm + 128);   // [buffer][warp][token][row]
-    uint8_t *stages = sm + 128 + 2 * 8 * 16 * 32 * 4;
+    uint8_t *stages = sm + 128 + 2 * 16 * 32 * 4;
     asm volatile("griddepcontrol.launch_dependents;");
     const int w = threadIdx.x / WARP, lane = threadIdx.x % WARP, g = lane >> 2, t = lane & 3;
     if (threadIdx.x == 0) {
@@ -1310,8 +1330,13 @@ __global__ void __launch_bounds__(256) moe_dn_x16_k(QW A, QW B, const Plan *plan
     if (early) plan_issue();
     asm volatile("griddepcontrol.wait;" ::: "memory");
     if (!early) plan_issue();
-    uint32_t a0[2], a1[2], a2[2], a3[2];   // chunks w, w + 8 (K = 512: 16 chunks)
-    float da[2], db[2], sa[2], sb[2];
+    // warp w: row group rg = w & 3 (8 of the tile's 32 rows) and chunk pairs (j, j + 8) for j in [4 hf, 4 hf + 4),
+    // hf = w >> 2. k_gemv2's sum for an output is ((0 + P0) + P1) + .. + P7, P_j = (0 + term_j) + term_{j+8}: warp hf = 0
+    // adds P0..P3 into the running sum, which warp hf = 1 continues with P4..P7 (same additions in the same order)
+    const int rg = w & 3, hf = w >> 2;
+    uint32_t a0[8], a1[8], a2[8], a3[8];   // index 2q + s: chunk 4 hf + q + 8 s
+    float da[8], db[8], sa[8], sb[8];
+    float (*red)[16][32] = (float (*)[16][32])(sm + 128);   // [buffer][token][row]: the hf = 0 running sums
     int cur = -2;
     for (int i = 0; i < mine; i++) {
         const int tile = tile_of(i), gi = tile < 64 ? -1 : (tile - 64) / 64;
@@ -1319,15 +1344,15 @@ __global__ void __launch_bounds__(256) moe_dn_x16_k(QW A, QW B, const Plan *plan
         if (gi != cur) {
             cur = gi;
 #pragma unroll
-            for (int k = 0; k < 2; k++) { a0[k] = a1[k] = a2[k] = a3[k] = 0; da[k] = db[k] = sa[k] = sb[k] = 0.f; }
+            for (int k = 0; k < 8; k++) { a0[k] = a1[k] = a2[k] = a3[k] = 0; da[k] = db[k] = sa[k] = sb[k] = 0.f; }
 #pragma unroll
             for (int h = 0; h < 2; h++) {
                 const int tok = g + 8 * h;
                 if (tok < np) {
                     const int64_t xr = gi < 0 ? T * 8 + tok : plan->in_row[gi][tok];
 #pragma unroll
-                    for (int k = 0; k < 2; k++) {
-                        const int c = w + 8 * k;
+                    for (int k = 0; k < 8; k++) {
+                        const int c = 4 * hf + k / 2 + 8 * (k & 1);
                         uint2 v = *(const uint2 *)(xq.q + xr * 512 + 32 * c + 8 * t);
                         float d = xq.d[xr * 16 + c], s = xq.s[xr * 32 + 2 * c] + xq.s[xr * 32 + 2 * c + 1];
                         if (h == 0) { a0[k] = v.x; a2[k] = v.y; da[k] = d; sa[k] = s; }
@@ -1343,62 +1368,73 @@ __global__ void __launch_bounds__(256) moe_dn_x16_k(QW A, QW B, const Plan *plan
                              : "=r"(ok) : "r"(b), "r"(par) : "memory");
         }
         const uint8_t *st = stages + (i % MGU_S) * MDN_STAGE;
-        float (*rd)[16][32] = red[i & 1];
+        float P[4][4];   // pair q: token g rows 2t, 2t + 1; token g + 8 the same
 #pragma unroll
-        for (int rg = 0; rg < 4; rg++) {   // weight rows 8 rg .. + 8 of the tile's 32
+        for (int q = 0; q < 4; q++) {
             float acc[4] = {0.f, 0.f, 0.f, 0.f};
-            if (gi < 0) {
+            const int j = 4 * hf + q;
 #pragma unroll
-                for (int k = 0; k < 2; k++) {
-                    const int c = w + 8 * k;
+            for (int s = 0; s < 2; s++) {
+                const int k = 2 * q + s, c = j + 8 * s;
+                if (gi < 0) {
                     uint2 bv = *(const uint2 *)(st + (8 * rg + g) * MDN_RS8 + 32 * c + 8 * t);
                     int c0[4] = {0, 0, 0, 0}, c1[4] = {0, 0, 0, 0};
                     mma16816(c0, a0[k], a1[k], bv.x);
                     mma16816(c1, a2[k], a3[k], bv.y);
                     const float d0 = h2f(st + 32 * MDN_RS8 + (8 * rg + 2 * t) * 48 + 2 * c), d1 = h2f(st + 32 * MDN_RS8 + (8 * rg + 2 * t + 1) * 48 + 2 * c);
                     const float mA = 0.f, sx = 0.f;
-                    acc[0] += da[k] * (d0 * c0[0] + d0 * c1[0]) - mA * sx;
-                    acc[1] += da[k] * (d1 * c0[1] + d1 * c1[1]) - mA * sx;
-                    acc[2] += db[k] * (d0 * c0[2] + d0 * c1[2]) - mA * sx;
-                    acc[3] += db[k] * (d1 * c0[3] + d1 * c1[3]) - mA * sx;
-                }
-            } else {   // chunk w + 8k: sub-block w of super-block k
-#pragma unroll
-                for (int k = 0; k < 2; k++) {
-                    uint2 bv = *(const uint2 *)(st + (8 * rg + g) * MDN_RS4 + k * 144 + 16 + 32 * (w / 2) + 8 * t);
-                    uint32_t b0 = (bv.x >> (4 * (w & 1))) & 0x0F0F0F0F, b1 = (bv.y >> (4 * (w & 1))) & 0x0F0F0F0F;
+                    acc[0] = mf(da[k], d0, c0[0], c1[0], mA, sx, acc[0]);
+                    acc[1] = mf(da[k], d1, c0[1], c1[1], mA, sx, acc[1]);
+                    acc[2] = mf(db[k], d0, c0[2], c1[2], mA, sx, acc[2]);
+                    acc[3] = mf(db[k], d1, c0[3], c1[3], mA, sx, acc[3]);
+                } else {   // chunk c: sub-block j of super-block s
+                    uint2 bv = *(const uint2 *)(st + (8 * rg + g) * MDN_RS4 + s * 144 + 16 + 32 * (j / 2) + 8 * t);
+                    uint32_t b0 = (bv.x >> (4 * (j & 1))) & 0x0F0F0F0F, b1 = (bv.y >> (4 * (j & 1))) & 0x0F0F0F0F;
                     int c0[4] = {0, 0, 0, 0}, c1[4] = {0, 0, 0, 0};
                     mma16816(c0, a0[k], a1[k], b0);
                     mma16816(c1, a2[k], a3[k], b1);
-                    const uint8_t *h0 = st + (8 * rg + 2 * t) * MDN_RS4 + k * 144, *h1 = h0 + MDN_RS4;
+                    const uint8_t *h0 = st + (8 * rg + 2 * t) * MDN_RS4 + s * 144, *h1 = h0 + MDN_RS4;
+                    float D0, M0, D1, M1;
                     int sc0, m0, sc1, m1;
-                    scale_min_k4(w, h0 + 4, sc0, m0);
-                    scale_min_k4(w, h1 + 4, sc1, m1);
-                    const float d0 = h2f(h0) * sc0, mA0 = h2f(h0 + 2) * m0, d1 = h2f(h1) * sc1, mA1 = h2f(h1 + 2) * m1;
-                    acc[0] += da[k] * (d0 * c0[0] + d0 * c1[0]) - mA0 * sa[k];
-                    acc[1] += da[k] * (d1 * c0[1] + d1 * c1[1]) - mA1 * sa[k];
-                    acc[2] += db[k] * (d0 * c0[2] + d0 * c1[2]) - mA0 * sb[k];
-                    acc[3] += db[k] * (d1 * c0[3] + d1 * c1[3]) - mA1 * sb[k];
+                    hdr_q4k(h0, j, D0, M0, sc0, m0);
+                    hdr_q4k(h1, j, D1, M1, sc1, m1);
+                    const float e0 = D0 * sc0, mA0 = M0 * m0, e1 = D1 * sc1, mA1 = M1 * m1;
+                    acc[0] = mf4(da[k], e0, c0[0], c1[0], mA0, sa[k], acc[0]);
+                    acc[1] = mf4(da[k], e1, c0[1], c1[1], mA1, sa[k], acc[1]);
+                    acc[2] = mf4(db[k], e0, c0[2], c1[2], mA0, sb[k], acc[2]);
+                    acc[3] = mf4(db[k], e1, c0[3], c1[3], mA1, sb[k], acc[3]);
                 }
             }
-            rd[w][g][8 * rg + 2 * t] = acc[0];
-            rd[w][g][8 * rg + 2 * t + 1] = acc[1];
-            rd[w][g + 8][8 * rg + 2 * t] = acc[2];
-            rd[w][g + 8][8 * rg + 2 * t + 1] = acc[3];
+#pragma unroll
+            for (int u = 0; u < 4; u++) P[q][u] = acc[u];
         }
-        __syncthreads();
+        float (*rd)[32] = red[i & 1];
+        if (hf == 0) {
+#pragma unroll
+            for (int u = 0; u < 4; u++) {
+                float sum = 0.f;
+#pragma unroll
+                for (int q = 0; q < 4; q++) sum += P[q][u];
+                rd[g + 8 * (u >> 1)][8 * rg + 2 * t + (u & 1)] = sum;
+            }
+        }
+        __syncthreads();   // the stage is read, the running sums are in
         if (w == 0 && i + MGU_S < mine) {
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             issue(i + MGU_S);
         }
-        for (int q = threadIdx.x; q < 16 * 32; q += 256) {   // 16 tokens x 32 rows
-            int tk = q / 32, rr = q % 32;
-            if (tk < np) {
-                float sum = 0.f;
-                for (int k = 0; k < 8; k++) sum += rd[k][tk][rr];
-                int r = (gi < 0 ? tile : (tile - 64) % 64) * 32 + rr;
-                if (gi < 0) sh[(int64_t)tk * 2048 + r] = sum;
-                else ye[(int64_t)plan->out_row[gi][tk] * 2048 + r] = sum;
+        if (hf == 1) {
+#pragma unroll
+            for (int u = 0; u < 4; u++) {
+                const int tk = g + 8 * (u >> 1), rr = 8 * rg + 2 * t + (u & 1);
+                float sum = rd[tk][rr];
+#pragma unroll
+                for (int q = 0; q < 4; q++) sum += P[q][u];
+                if (tk < np) {
+                    int r = (gi < 0 ? tile : (tile - 64) % 64) * 32 + rr;
+                    if (gi < 0) sh[(int64_t)tk * 2048 + r] = sum;
+                    else ye[(int64_t)plan->out_row[gi][tk] * 2048 + r] = sum;
+                }
             }
         }
     }
@@ -1490,7 +1526,7 @@ extern "C" int k_moe_dn(QW A, QW B, const Plan *plan, QX xq, float *ye, float *s
     static int nosmall = getenv("QWEN4_NOMOE_SMALL") != NULL;   // A/B: below T = 4 the dp4a pair, T = 4 the kernel below
     if (off || T > 16 || A.type != QT_Q4_K || B.type != QT_Q8_0 || A.cols != 512 || A.rows != 2048 || B.rows != 2048 || B.cols != 512) return 0;
     if (T > 8) {   // 9 .. 16 rows: bit-identical to the k_gemv2 path these windows took before
-        const int smem16 = 128 + 2 * 8 * 16 * 32 * 4 + MGU_S * MDN_STAGE;
+        const int smem16 = 128 + 2 * 16 * 32 * 4 + MGU_S * MDN_STAGE;
         static int grid16 = 0;
         if (!grid16) {
             cudaFuncSetAttribute(moe_dn_x16_k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem16);
