@@ -1598,7 +1598,7 @@ extern "C" int k_moe_gu(QW A, QW B, const Plan *plan, QX xq, float *gu, int T, c
     return 1;
 }
 template <int TYPE, int NW, int S, bool WIDE>
-static void gemv_mmp(const QW &W, const Plan *plan, QX xq, float *y, int64_t ldy, int acc, GemvOpt sp, cudaStream_t st) {
+static void gemv_mmp(const QW &W, const Plan *plan, QX xq, float *y, int64_t ldy, int acc, GemvOpt sp, cudaStream_t st, int np) {
     constexpr int NT = WIDE ? 16 : 8;
     const int smem = 128 + 2 * NW * NT * 8 * 4 + S * MmpLay<TYPE, NW * 256>::size;
     static int grid = 0;
@@ -1609,14 +1609,19 @@ static void gemv_mmp(const QW &W, const Plan *plan, QX xq, float *y, int64_t ldy
         cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, 0);
         grid = (occ < 1 ? 1 : occ) * nsm;
     }
-    // as few blocks as give the same number of tiles per block: every block reads all of x once
+    // windows of 1-3 rows (weight streaming dominates): one block per resident slot (tiles b, b + grid, ..). The fewest
+    // blocks with the same tiles per block left SMs with one block next to SMs with two, so the bulk copies in flight
+    // were unevenly spread (RTX 5090: T=1 window 2.53 -> 2.49 ms, plain decode +2.5%). Wider windows keep the fewest
+    // blocks: every block reads all of x once, and there one block per slot was slower (T=6/8 +0.6%, edit -0.5%).
+    // Each tile's rows are summed by one block in the same order either way, so the output does not change.
     int ntiles = (W.rows + 7) / 8, per = (ntiles + grid - 1) / grid;
-    launch_smem(gemv_mmp_k<TYPE, NW, S, WIDE>, dim3((ntiles + per - 1) / per), dim3(NW * WARP), smem, st, W, plan, xq, y, ldy, acc, sp);
+    int nb = np <= 3 ? (ntiles < grid ? ntiles : grid) : (ntiles + per - 1) / per;
+    launch_smem(gemv_mmp_k<TYPE, NW, S, WIDE>, dim3(nb), dim3(NW * WARP), smem, st, W, plan, xq, y, ldy, acc, sp);
 }
 template <int TYPE, bool WIDE>
-static void gemv_mmp_w(const QW &W, const Plan *plan, QX xq, float *y, int64_t ldy, int acc, GemvOpt ep, cudaStream_t st) {
-    if (W.cols == 4096) gemv_mmp<TYPE, 16, 2, WIDE>(W, plan, xq, y, ldy, acc, ep, st);
-    else gemv_mmp<TYPE, 8, 2, WIDE>(W, plan, xq, y, ldy, acc, ep, st);
+static void gemv_mmp_w(const QW &W, const Plan *plan, QX xq, float *y, int64_t ldy, int acc, GemvOpt ep, cudaStream_t st, int np) {
+    if (W.cols == 4096) gemv_mmp<TYPE, 16, 2, WIDE>(W, plan, xq, y, ldy, acc, ep, st, np);
+    else gemv_mmp<TYPE, 8, 2, WIDE>(W, plan, xq, y, ldy, acc, ep, st, np);
 }
 static int mmp_range(int which) {   // QWEN4_MMP=lo,hi: window widths on the tensor-core dense GEMV (0,0 = off)
     static int lo = -1, hi = -1;
@@ -1642,8 +1647,8 @@ extern "C" void k_gemv(QW W, const Plan *plan, int ngroups, int np, int mode, co
     // dense Q8_0 / Q6_K (and the router with its routing epilogue, up to 8 rows): the persistent tensor-core kernel
     if (xq.q && (W.type == QT_Q8_0 || W.type == QT_Q6_K) && ngroups == 1 && np >= mmp_range(0) && np <= mmp_range(1) &&
         (W.cols == 2048 || W.cols == 4096) && (!ep.counter || (W.cols == 2048 && np <= 8))) {
-        if (W.type == QT_Q8_0) np <= 8 ? gemv_mmp_w<QT_Q8_0, false>(W, plan, xq, y, ldy, acc, ep, st) : gemv_mmp_w<QT_Q8_0, true>(W, plan, xq, y, ldy, acc, ep, st);
-        else np <= 8 ? gemv_mmp_w<QT_Q6_K, false>(W, plan, xq, y, ldy, acc, ep, st) : gemv_mmp_w<QT_Q6_K, true>(W, plan, xq, y, ldy, acc, ep, st);
+        if (W.type == QT_Q8_0) np <= 8 ? gemv_mmp_w<QT_Q8_0, false>(W, plan, xq, y, ldy, acc, ep, st, np) : gemv_mmp_w<QT_Q8_0, true>(W, plan, xq, y, ldy, acc, ep, st, np);
+        else np <= 8 ? gemv_mmp_w<QT_Q6_K, false>(W, plan, xq, y, ldy, acc, ep, st, np) : gemv_mmp_w<QT_Q6_K, true>(W, plan, xq, y, ldy, acc, ep, st, np);
         return;
     }
     if (np > 4) ep.static_plan = 0;   // (the other kernels' L2 prefetch costs a little at T >= 8)
