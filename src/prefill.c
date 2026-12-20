@@ -83,7 +83,12 @@ int pf_chunk(const Model *m) {
     }
     return v;
 }
-// whether the batched path covers this model's weight types (else prompts take step())
+// the hc down product pf_hc computes correctly: Q8_0 with K split in 4. Another type would go through pf_mm, whose
+// input is F->xq's first rows (x's int8 copy), not the norm(h) * nw rows that k_pf_hc_norm writes after them
+static int pf_hc_down_ok(QW W) { return W.type == QT_Q8_0 && W.cols % 1024 == 0; }
+// whether the batched path covers this model's weight types (else prompts take step()): the routed experts in Q4_K or
+// Q8_0, the shared expert's down product one k_pf_gemm takes (it has no fallback; QWEN4_QUANT sh=q5k|q6k) and the hc
+// down products in Q8_0 (hcd= other than q8)
 int pf_supported(Model *m) {
     static int v = -1;
     if (v >= 0) return v;
@@ -92,6 +97,9 @@ int pf_supported(Model *m) {
         Layer *L = &m->L[l];
         if (L->gate.type != QT_Q4_K && L->gate.type != QT_Q8_0) v = 0;
         if (L->down.type != QT_Q4_K && L->down.type != QT_Q8_0) v = 0;
+        if (!k_pf_gemm_ok(L->sh_down) || !pf_hc_down_ok(L->hc_down[0]) || !pf_hc_down_ok(L->hc_down[1])) v = 0;
+        if (!v) fprintf(stderr, "batched prefill off: layer %d has a weight type it does not take (QWEN4_QUANT); prompts go "
+                                "through the window path\n", l);
     }
     if (!m->int8) v = 0;
     return v;
@@ -208,7 +216,7 @@ static void pf_hc(Model *m, int ysrc, const float *o_prev, const float *nw, QW d
     cudaStream_t st = m->st;
     // F->xq rows: x's int8 copy (2048 columns), then norm(h) * nw's (8192, the down input), then o's (256, the up input)
     QX nq = {F->xq.q + (int64_t)T * 2048, F->xq.d + (int64_t)T * 64, F->xq.s + (int64_t)T * 128};
-    int splitk = down.type == QT_Q8_0 && down.cols % 1024 == 0;
+    int splitk = pf_hc_down_ok(down);   // always (pf_supported): the pf_mm below would read F->xq, not nq
     QX nqw = {nq.q, nq.d, splitk ? NULL : nq.s};   // the sums of 16 only for a Q4_K down (the fused mix reads q and d)
     QX oq = {F->xq.q + (int64_t)T * 10240, F->xq.d + (int64_t)T * 320, F->xq.s + (int64_t)T * 640};
     P("hc_norm", k_pf_hc_norm(F->h, F->hs, hin, hout, ysrc == 1 ? F->y : ysrc == 2 ? F->sh : NULL, ysrc == 2 ? F->ye : NULL, F->wts,
