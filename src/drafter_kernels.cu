@@ -19,10 +19,16 @@ template <typename... KA, typename... A>
 static void launch(void (*k)(KA...), dim3 g, dim3 b, size_t smem, cudaStream_t st, A... a) {
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = g; cfg.blockDim = b; cfg.stream = st; cfg.dynamicSmemBytes = smem;
-    cudaLaunchAttribute at[1];
+    cudaLaunchAttribute at[2];
     at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     at[0].val.programmaticStreamSerializationAllowed = 1;
-    cfg.attrs = at; cfg.numAttrs = 1;
+    // the draft block's kernels are narrow (8 rows) like the narrow verify windows: a small shared-memory carveout
+    // (more L1) is faster (QWEN4_DF_CARVE: percent, -1 the driver's choice; RTX 5090 think +0.3%, 0 measured -1.5%)
+    static int dc = -2;
+    if (dc == -2) dc = getenv("QWEN4_DF_CARVE") ? atoi(getenv("QWEN4_DF_CARVE")) : 10;
+    at[1].id = cudaLaunchAttributePreferredSharedMemoryCarveout;
+    at[1].val.sharedMemCarveout = dc;
+    cfg.attrs = at; cfg.numAttrs = dc >= 0 ? 2 : 1;
     cudaLaunchKernelEx(&cfg, k, (KA)a...);
 }
 #define DF_H 2048

@@ -112,6 +112,7 @@ Three groups:
 | `QWEN4_NOPOSTCK` | unset | `--serve`: do not save a post-decode recurrent checkpoint after generation (A/B) |
 | `QWEN4_CARVE` | driver | L1 / shared-memory carveout percent for every launch (100 measured slower) |
 | `QWEN4_CARVE_T` | `8,10,25` | `Tmax,lo,hi`: carveout percent of decode graphs of width <= Tmax / wider (-1: the driver's choice); `QWEN4_CARVE` overrides it |
+| `QWEN4_DF_CARVE` | 10 | carveout percent of the DFlash2 drafter's own kernels (`drafter_kernels.cu`; -1: the driver's choice) |
 
 ## Engine: measurement and debugging (tools)
 
