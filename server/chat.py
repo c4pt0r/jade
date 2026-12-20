@@ -11,10 +11,11 @@ from __future__ import annotations
 
 import json
 import os
+from array import array
 import sys
 import random
 import threading
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -31,6 +32,7 @@ IMAGE_PAD_ID = 248056                       # <|image_pad|>: one per image in th
 CTX_SLACK = 16                              # the engine stops once host_pos + MAXT reaches the context
 SHARED_RECENT = 8                           # system prefixes remembered for their common part with a new one
 SHARED_MIN = 256                            # a shared prefix this short is not worth a checkpoint
+SEG_CACHE_BYTES = 128 << 20                 # segment ids kept for the next request of a conversation (estimated bytes)
 
 
 def _byte_decoder() -> dict[str, int]:
@@ -44,6 +46,12 @@ def _byte_decoder() -> dict[str, int]:
             cs.append(256 + n)
             n += 1
     return {chr(c): b for b, c in zip(bs, cs)}
+
+
+def _seg_bytes(key, ids) -> int:
+    """What a segment cache entry holds, roughly: its text (up to 4 bytes a character), its ids (an int object and a
+    tuple slot each) and the entry's own overhead (key tuple, value tuple, dict slot)."""
+    return 4 * len(key[1]) + 36 * len(ids) + 300
 
 
 class Tokenizer:
@@ -64,6 +72,9 @@ class Tokenizer:
             self.bytes[t["id"]] = t["content"].encode("utf-8")
             self.controls.append(t["content"])
         self.literals = qt.literal_tags(self.controls)
+        self.seg_cache: OrderedDict = OrderedDict()      # (allow_special, text) -> ids: segments tokenize alone, so
+        self.seg_cache_bytes = 0                         # a conversation's earlier turns need not be tokenized again
+        self.seg_lock = threading.Lock()
 
     def encode(self, text: str, plain=()) -> list[int]:
         """`text` with control-token text read as tokens, except inside the (start, end) spans of `plain`."""
@@ -81,15 +92,39 @@ class Tokenizer:
 
     def encode_segments(self, segs) -> list[int]:
         """Each segment tokenized on its own: control-token text is a token only where the segment allows it."""
-        segs = [s for s in segs if s.text]
-        special = [k for k, s in enumerate(segs) if s.allow_special]
-        data = [k for k, s in enumerate(segs) if not s.allow_special]
-        out: list[list[int]] = [[]] * len(segs)
+        return [t for ids in self.encode_each(segs) for t in ids]
+
+    def encode_each(self, segs) -> list[list[int]]:
+        """The ids of each segment, tokenized on its own (an empty segment has none). Segments seen recently come from
+        a cache: a conversation resends all its earlier turns with every request."""
+        segs = list(segs)
+        out: list = [()] * len(segs)
+        miss = []
+        with self.seg_lock:
+            for k, s in enumerate(segs):
+                if s.text:
+                    ids = self.seg_cache.get((s.allow_special, s.text))
+                    if ids is None:
+                        miss.append(k)
+                    else:
+                        self.seg_cache.move_to_end((s.allow_special, s.text))
+                        out[k] = ids
+        special = [k for k in miss if segs[k].allow_special]
+        data = [k for k in miss if not segs[k].allow_special]
         for tok, idx in ((self.tok, special), (self.plain, data)):
             if idx:
                 for k, enc in zip(idx, tok.encode_batch([segs[k].text for k in idx], add_special_tokens=False)):
-                    out[k] = enc.ids
-        return [t for ids in out for t in ids]
+                    out[k] = tuple(enc.ids)
+        if miss:
+            with self.seg_lock:
+                for k in miss:
+                    key = (segs[k].allow_special, segs[k].text)
+                    if key not in self.seg_cache:
+                        self.seg_cache[key] = out[k]
+                        self.seg_cache_bytes += _seg_bytes(key, out[k])
+                while self.seg_cache_bytes > SEG_CACHE_BYTES and self.seg_cache:
+                    self.seg_cache_bytes -= _seg_bytes(*self.seg_cache.popitem(last=False))
+        return out
 
     def token_bytes(self, t: int) -> bytes:
         return self.bytes[t] if 0 <= t < len(self.bytes) else b""
@@ -187,6 +222,22 @@ def expand_images(ids: list[int], images: list) -> list[int]:
     return out + ids[at:]
 
 
+def common_prefix(a: bytes, b: bytes) -> int:
+    """How many leading int32 ids two id strings share: len(os.path.commonprefix) of the id lists, found by bisecting
+    on byte-slice comparisons (memcmp) instead of a Python loop over thousands of ids."""
+    n = min(len(a), len(b)) // 4 * 4
+    if a[:n] == b[:n]:
+        return n // 4
+    lo, hi = 0, n                       # a[:lo] == b[:lo], a[:hi] != b[:hi]
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if a[lo:mid] == b[lo:mid]:
+            lo = mid
+        else:
+            hi = mid
+    return lo // 4
+
+
 class ChatPrompts:
     """Builds the engine prompt of a chat request."""
 
@@ -195,7 +246,7 @@ class ChatPrompts:
         self.template = qt.ChatTemplate.from_file(template_path)
         self.encoder = qwen4_encoding.Qwen4ChatEncoder()
         self.defaults = defaults or Defaults()
-        self.recent: deque = deque(maxlen=SHARED_RECENT)   # recent system prefixes (tuples of ids)
+        self.recent: deque = deque(maxlen=SHARED_RECENT)   # recent system prefixes (ids as int32 bytes)
         self.lock = threading.Lock()
 
     def render_flat(self, messages, tools, kwargs) -> tuple[str, list]:
@@ -223,7 +274,8 @@ class ChatPrompts:
             why = "its text differs from the template's"
         if segs is not None and "".join(s.text for s in segs) == text:
             k = next((i for i, s in enumerate(segs) if not s.tag.startswith(("sys/", "tools/"))), len(segs))
-            return self.tok.encode_segments(segs), len(self.tok.encode_segments(segs[:k]))   # segments encode alone
+            each = self.tok.encode_each(segs)                                   # segments encode alone
+            return [t for ids in each for t in ids], sum(len(ids) for ids in each[:k])
         print(f"[server] warning: prompt tokenized whole: {why}", file=sys.stderr, flush=True)
         return self.tok.encode(*self.render_flat(messages, tools, kwargs)), 0
 
@@ -233,9 +285,9 @@ class ChatPrompts:
         system prefix (pi's differ in the working directory near their end, say)."""
         if head < SHARED_MIN or head >= len(ids):
             return []
-        sys_ids = tuple(ids[:head])
+        sys_ids = array("i", ids[:head]).tobytes()     # compared as bytes: equality and prefixes run as memcmp
         with self.lock:
-            common = max((len(os.path.commonprefix([sys_ids, r])) for r in self.recent if r != sys_ids), default=0)
+            common = max((common_prefix(sys_ids, r) for r in self.recent if r != sys_ids), default=0)
             if sys_ids in self.recent:
                 self.recent.remove(sys_ids)
             self.recent.append(sys_ids)
